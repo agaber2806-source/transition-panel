@@ -1,0 +1,263 @@
+// ---- glass captions: layout and drawing. Everything is in output pixels, U = one design unit (frame short side / 1080)
+var GLD = (function () {
+  function cl(x) { return x < 0 ? 0 : x > 1 ? 1 : x; } function eo(x) { x = cl(x); return 1 - Math.pow(1 - x, 3); } function bk(x) { x = cl(x); var c = 1.4, y = x - 1; return 1 + (c + 1) * y * y * y + c * y * y; } function mix(a, b, t) { return a + (b - a) * t; }
+  function rgba(h, a) { var n = parseInt(h.slice(1), 16); return 'rgba(' + (n >> 16) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')'; }
+  function lum(h) { var n = parseInt(h.slice(1), 16); return (n >> 16) * .3 + (n >> 8 & 255) * .59 + (n & 255) * .11; }
+  function path(g, x, y, w, h, r) { r = Math.max(0, Math.min(r, w / 2, h / 2)); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+  function rr(g, x, y, w, h, r) { g.beginPath(); path(g, x, y, w, h, r); }
+  function ar(s) { return /[\u0590-\u08ff\ufb50-\ufefc]/.test(s); }
+  var mc = null, A = null, B = null, D = null, last = null; function cv(w, h) { var c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+  // words of one caption -> balanced lines with the place of every word (right to left when the caption is Arabic)
+  function lay(s, P, W, H, U, F) {
+    mc = mc || cv(8, 8).getContext('2d'); var px = 66 * U * P.z / 100, g = mc; g.font = '700 ' + px + 'px ' + F; var rt = ar(s); g.direction = rt ? 'rtl' : 'ltr';
+    var X = s.split(/\s+/).filter(Boolean), w = X.map(function (x) { return g.measureText(x).width; }), sp = px * (P.m === 'lens' ? .42 : .27), pad = P.k === 'strip' ? 60 * U : 46 * U * Math.max(.7, P.z / 100), max = Math.max(px * 2, W * P.w / 100 - 2 * pad), big = Math.max.apply(null, w.concat([1])); if (big > max) { px *= max / big; sp *= max / big; w = w.map(function (v) { return v * max / big; }); }
+    function split(m) { var L = [[]], n = 0; w.forEach(function (v, i) { var c = L[L.length - 1]; if (c.length && n + sp + v > m) { L.push([i]); n = v; } else { n += (c.length ? sp : 0) + v; c.push(i); } }); return L; }
+    var L = split(max + .5), lo = big, hi = max + .5; for (var k = 0; k < 14; k++) { var m = (lo + hi) / 2; if (split(m).length > L.length) lo = m; else hi = m; } L = split(hi);
+    var lh = px * 1.42, bw = 0, O = []; L.forEach(function (l, j) {
+      var v = l.slice(); if (rt) { var q = [], run = []; l.forEach(function (i) { if (!ar(X[i]) && /[A-Za-z0-9]/.test(X[i])) run.unshift(i); else { q = q.concat(run); run = []; q.push(i); } }); v = q.concat(run); }
+      var tot = l.reduce(function (a, i) { return a + w[i]; }, 0) + sp * (l.length - 1), x = rt ? tot / 2 : -tot / 2; bw = Math.max(bw, tot); v.forEach(function (i) { O[i] = { t: X[i], x: rt ? x - w[i] / 2 : x + w[i] / 2, y: (j - (L.length - 1) / 2) * lh, w: w[i] }; x += (rt ? -1 : 1) * (w[i] + sp); });
+    });
+    // the time of each word follows its length
+    var len = X.map(function (x) { return x.length + 1.5; }), all = len.reduce(function (a, b) { return a + b; }, 0), n = 0; O.forEach(function (o, i) { o.a = n / all; n += len[i]; o.b = n / all; });
+    return { O: O, px: px, rt: rt, w: P.k === 'strip' ? W : bw + 2 * pad, h: L.length * lh + (P.k === 'strip' ? 34 : 40) * U * Math.max(.7, P.z / 100), n: L.length, F: F };
+  }
+  // the blurred picture behind the glass
+  function back(im, P, W, H, U) {
+    var s = Math.min(1, 960 / Math.max(W, H)), w = Math.round(W * s), h = Math.round(H * s); if (!B || B.width !== w || B.height !== h) B = cv(w, h); var g = B.getContext('2d'), b = P.b * .5 * U * s;
+    g.filter = 'none'; g.fillStyle = '#1b2230'; g.fillRect(0, 0, w, h); if (im) { var o = b * 2; g.filter = 'saturate(' + (P.k === 'liquid' ? 1.25 : 1.5) + ')'; g.drawImage(im, 0, 0, w, h); if (b > .3) { g.filter += ' blur(' + b.toFixed(2) + 'px)'; g.drawImage(im, 0, 0, w, h); g.drawImage(im, 0, 0, w, h); } g.filter = 'none'; } return s;
+  }
+  // one piece of glass: what is behind it, bent near the edge like real glass, tinted, with a lit rim
+  function glass(g, P, s, x, y, w, h, r, U, al) {
+    if (w < 4 || h < 4 || al <= 0) return; r = Math.min(r, w / 2, h / 2); var bw = B.width, bh = B.height, iw = Math.max(2, Math.ceil(w * s)), ih = Math.max(2, Math.ceil(h * s)), bx = x * s, by = y * s, R = Math.max(2, Math.min(ih * .42, 44 * U * s)), K = P.e / 100 * R * 1.9, rs = r * s;
+    if (!A || A.width < iw || A.height < ih) A = cv(iw + 40, ih + 20); var src = B.getContext('2d').getImageData(0, Math.max(0, Math.floor(by - R)), bw, Math.max(1, Math.min(bh, Math.ceil(by + ih + R)) - Math.max(0, Math.floor(by - R)))), S = src.data, sh = src.height, oy = Math.max(0, Math.floor(by - R)), ag = A.getContext('2d'), out = ag.createImageData(iw, ih), Q = out.data, hx = iw / 2, hy = ih / 2, L = 0, n = 0;
+    for (var j = 0, k = 0; j < ih; j++) for (var i = 0; i < iw; i++, k += 4) {
+      var px = i + .5 - hx, py = j + .5 - hy, qx = Math.abs(px) - (hx - rs), qy = Math.abs(py) - (hy - rs), d, nx, ny;
+      if (qx > 0 && qy > 0) { var m = Math.sqrt(qx * qx + qy * qy) || 1; d = rs - m; nx = qx / m; ny = qy / m; } else if (qx > qy) { d = rs - qx; nx = 1; ny = 0; } else { d = rs - qy; nx = 0; ny = 1; }
+      var u = bx + i, v = by + j; if (d < R && K) { var z = 1 - Math.max(0, d) / R, a = z * z * z * K; u -= (px < 0 ? -nx : nx) * a; v -= (py < 0 ? -ny : ny) * a; }
+      u = u < 0 ? 0 : u > bw - 1.01 ? bw - 1.01 : u; v -= oy; v = v < 0 ? 0 : v > sh - 1.01 ? sh - 1.01 : v; var u0 = u | 0, v0 = v | 0, fu = u - u0, fv = v - v0, p = (v0 * bw + u0) * 4, p2 = sh > 1 ? p + bw * 4 : p, c0 = (1 - fu) * (1 - fv), c1 = fu * (1 - fv), c2 = (1 - fu) * fv, c3 = fu * fv;
+      Q[k] = S[p] * c0 + S[p + 4] * c1 + S[p2] * c2 + S[p2 + 4] * c3; Q[k + 1] = S[p + 1] * c0 + S[p + 5] * c1 + S[p2 + 1] * c2 + S[p2 + 5] * c3; Q[k + 2] = S[p + 2] * c0 + S[p + 6] * c1 + S[p2 + 2] * c2 + S[p2 + 6] * c3; Q[k + 3] = 255; if (!(k & 28)) { L += Q[k] * .3 + Q[k + 1] * .59 + Q[k + 2] * .11; n++; }
+    }
+    ag.clearRect(0, 0, A.width, A.height); ag.putImageData(out, 0, 0); L /= n || 1; g.save(); g.globalAlpha *= al;
+    if (P.k !== 'strip') { g.save(); g.beginPath(); g.rect(x - 90 * U, y - 90 * U, w + 180 * U, h + 180 * U); path(g, x, y, w, h, r); g.clip('evenodd'); g.shadowColor = 'rgba(0,0,0,.42)'; g.shadowBlur = 34 * U; g.shadowOffsetY = 10 * U; rr(g, x, y, w, h, r); g.fillStyle = '#000'; g.fill(); g.restore(); }
+    g.save(); rr(g, x, y, w, h, r); g.clip(); g.imageSmoothingQuality = 'high'; g.drawImage(A, 0, 0, iw, ih, x, y, iw / s, ih / s);
+    var T = P.k === 'dark' ? '#0a0e16' : P.k === 'color' ? P.c : '#ffffff', o = P.o / 100, tl = lum(T); g.fillStyle = rgba(T, o); g.fillRect(x, y, w, h); L = L * (1 - o) + tl * o;
+    // the words stay readable over bright or dark footage
+    var ft = lum(P.f) > 128; if (ft && L > 112) { g.fillStyle = 'rgba(8,12,20,' + (1 - 112 / L).toFixed(3) + ')'; g.fillRect(x, y, w, h); } else if (!ft && L < 165) { g.fillStyle = 'rgba(255,255,255,' + ((165 - L) / (255 - L)).toFixed(3) + ')'; g.fillRect(x, y, w, h); }
+    var q = g.createLinearGradient(0, y, 0, y + h); q.addColorStop(0, 'rgba(255,255,255,.22)'); q.addColorStop(.45, 'rgba(255,255,255,.03)'); q.addColorStop(1, 'rgba(255,255,255,.09)'); g.fillStyle = q; g.fillRect(x, y, w, h); g.restore();
+    var lw = 2 * U; q = g.createLinearGradient(x, y, x + Math.min(w, h * 3), y + h); q.addColorStop(0, 'rgba(255,255,255,.95)'); q.addColorStop(.35, 'rgba(255,255,255,.28)'); q.addColorStop(.7, 'rgba(255,255,255,.2)'); q.addColorStop(1, 'rgba(255,255,255,.7)'); g.strokeStyle = q; g.lineWidth = lw;
+    if (P.k === 'strip') { g.beginPath(); g.moveTo(x, y); g.lineTo(x + w, y); g.moveTo(x, y + h); g.lineTo(x + w, y + h); g.stroke(); } else { rr(g, x + lw / 2, y + lw / 2, w - lw, h - lw, r - lw / 2); g.stroke(); }
+    g.restore();
+  }
+  // L: captions {t,a,b} in seconds, t: time, im: the picture of this moment. Returns the box that was drawn
+  function scene(g, L, P, t, im, W, H, F) {
+    var i = -1; L.forEach(function (c, j) { if (c.t && t >= c.a && t < c.b) i = j; }); if (i < 0) return null; var c = L[i], U = Math.min(W, H) / 1080, pr = L[i - 1], nx = L[i + 1], jn = pr && pr.t && c.a - pr.b < .09, jx = nx && nx.t && nx.a - c.b < .09, G = lay(c.t, P, W, H, U, F), u = t - c.a, d = c.b - c.a, v = c.b - t, E = Math.min(.42, d * .4), X = Math.min(.24, d * .25);
+    var w = G.w, h = G.h, en = jn ? 1 : eo(u / E), ex = jx ? 1 : eo(v / X), sc = 1, dy = 0, al = 1; if (jn && u < .34) { var G0 = lay(pr.t, P, W, H, U, F), m = bk(u / .34); w = mix(G0.w, w, m); h = mix(G0.h, h, m); }
+    if (!jn) { al = cl(u / (E * .6)); if (P.i === 'up') { dy = (1 - en) * 60 * U; sc = mix(.94, 1, en); } else if (P.i === 'zoom') sc = mix(.6, 1, bk(u / E)); else if (P.i === 'open') w = mix(Math.min(h, w), w, eo(u / (E * 1.2))); } if (!jx) { al *= ex; sc *= mix(.96, 1, ex); }
+    var mg = 24 * U, cx = P.k === 'strip' ? W / 2 : Math.max(mg + G.w / 2, Math.min(W - mg - G.w / 2, W * P.x / 100)), cy = Math.max(mg + G.h / 2, Math.min(H - mg - G.h / 2, H * P.y / 100)), bw = w * (P.k === 'strip' ? 1 : sc), bh = h * sc, r = P.k === 'strip' ? 0 : P.r / 100 * Math.min(h, G.px * 2.1) / 2 * sc, s = back(im, P, W, H, U), x = cx - bw / 2, y = cy + dy - bh / 2;
+    glass(g, P, s, x, y, bw, bh, r, U, al);
+    // a line of light crosses the glass when it comes in
+    var sw = jn ? 2 : (u - .12) / .75; if (sw > 0 && sw < 1 && P.s) { g.save(); rr(g, x, y, bw, bh, r); g.clip(); var gx = x - bh + (bw + 2 * bh) * sw, lg = g.createLinearGradient(gx - bh * .7, y, gx + bh * .7, y + bh * .5); lg.addColorStop(0, 'rgba(255,255,255,0)'); lg.addColorStop(.5, 'rgba(255,255,255,' + (.38 * al).toFixed(3) + ')'); lg.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = lg; g.fillRect(x, y, bw, bh); g.restore(); }
+    var t0 = jn ? .06 : Math.min(.18, E * .5), tl = Math.max(.1, d - t0 - .12), q = (u - t0) / tl, ta = jn ? cl(u / .16) : cl((u - t0 * .6) / .2), te = cl(v / (jx ? .1 : X)); g.save(); rr(g, x, y, bw, bh, r); g.clip(); g.translate(cx, cy + dy); g.scale(sc, sc); var dark = lum(P.f) <= 128;
+    if (P.m === 'lens' && G.O.length) { // a small drop of glass slides under the word that is being said
+      var a = 0; G.O.forEach(function (o, k) { if (q >= o.a) a = k; }); var o1 = G.O[a], o0 = G.O[Math.max(0, a - 1)], z = o0.y === o1.y ? eo((q - o1.a) * tl / .13) : 1, fa = o0.y === o1.y ? 1 : cl((q - o1.a) * tl / .12), lx = mix(o0.x, o1.x, z), lw = mix(o0.w, o1.w, z) + 24 * U * P.z / 100, lh = G.px * 1.3; g.globalAlpha = ta * te * fa * al; rr(g, lx - lw / 2, o1.y - lh / 2, lw, lh, Math.min(lh / 2, 4 * U + r * .7)); g.fillStyle = rgba(P.c, .92); g.fill(); var k2 = g.createLinearGradient(0, o1.y - lh / 2, 0, o1.y + lh / 2); k2.addColorStop(0, 'rgba(255,255,255,.4)'); k2.addColorStop(.5, 'rgba(255,255,255,0)'); g.fillStyle = k2; g.fill(); g.lineWidth = 1.5 * U; g.strokeStyle = 'rgba(255,255,255,.55)'; g.stroke(); }
+    g.font = '700 ' + G.px + 'px ' + F; g.direction = G.rt ? 'rtl' : 'ltr'; g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+    G.O.forEach(function (o) {
+      var on = q >= o.a && q < o.b || (o === G.O[G.O.length - 1] && q >= o.b), za = 1, zy = 0; if (P.m === 'word') { var e = (q - o.a * .8) * tl / .22; za = cl(e); zy = (1 - eo(e)) * G.px * .35; } g.globalAlpha = al * te * (P.m === 'word' ? za : ta); if (g.globalAlpha <= 0) return;
+      g.shadowColor = dark || (on && P.m === 'lens') ? 'transparent' : 'rgba(0,0,0,.4)'; g.shadowBlur = 7 * U; g.shadowOffsetY = 2 * U; g.fillStyle = on && P.m === 'col' ? P.c : on && P.m === 'lens' ? (lum(P.c) > 150 ? '#10151f' : '#ffffff') : P.f; g.fillText(o.t, o.x, o.y + G.px * .34 + zy);
+    }); g.restore(); return { x: cx - G.w / 2, y: cy - G.h / 2, w: G.w, h: G.h };
+  }
+  return { scene: scene, ar: ar };
+})();
+
+var GLSHOST = "var GLSH = (function () {\n  var T = 254016000000;\n  function norm(p) { return String(p).replace(/\\\\/g, \"/\").toLowerCase(); }\n  function mp(c) { try { return String(c.projectItem.getMediaPath() || \"\"); } catch (e) { return \"\"; } }\n  function where(s, p) { if (!p) return null; p = norm(p); for (var v = 0; v < s.videoTracks.numTracks; v++) { var t = s.videoTracks[v]; for (var k = 0; k < t.clips.numItems; k++) if (norm(mp(t.clips[k])) === p) return [v, t.clips[k]]; } return null; }\n  function info() { var s = app.project.activeSequence; if (!s) return \"ERR seq\"; return [\"OK\", s.sequenceID, s.frameSizeHorizontal, s.frameSizeVertical, s.timebase, s.getPlayerPosition().ticks, s.end].join(\"|\"); }\n  // the caption layer under the playhead\n  function under() { var s = app.project.activeSequence; if (!s) return \"ERR seq\"; var ph = Number(s.getPlayerPosition().ticks); for (var v = s.videoTracks.numTracks - 1; v >= 0; v--) { var t = s.videoTracks[v]; for (var k = 0; k < t.clips.numItems; k++) { var c = t.clips[k], p = mp(c); if (Number(c.start.ticks) <= ph && Number(c.end.ticks) > ph && /\\/glass_\\d+\\.mov$/.test(norm(p))) return [\"OK\", norm(p).replace(/^.*\\//, \"\"), Number(c.start.ticks) - Number(c.inPoint.ticks)].join(\"|\"); } } return \"ERR none\"; }\n  // Premiere itself draws what is under the captions (cuts, colours and effects included). The layers from the old captions up are hidden meanwhile\n  function grab(a, b, out, old) {\n    var s = app.project.activeSequence; if (!s) return \"ERR seq\"; a = a * 1; b = b * 1; var w = where(s, old), n = s.videoTracks.numTracks, top = -1, v, k, off = [], i0 = s.getInPoint(), o0 = s.getOutPoint(), r;\n    for (v = 0; v < (w ? w[0] : n); v++) { var t = s.videoTracks[v]; for (k = 0; k < t.clips.numItems; k++) if (Number(t.clips[k].start.ticks) < b && Number(t.clips[k].end.ticks) > a) top = v; }\n    if (top < 0) return \"ERR empty\"; if (w) top = w[0] - 1;\n    var f = new File(app.path), base = f.exists && !(f instanceof Folder) ? f.parent.fsName : new Folder(app.path).fsName, P = new File(base + \"/MediaIO/systempresets/4E49434B_48323634/00 - Match Source - Medium bitrate.epr\"); if (!P.exists) P = new File(new Folder(app.path).fsName + \"/MediaIO/systempresets/4E49434B_48323634/01 - Match Source - Medium bitrate.epr\"); if (!P.exists) return \"ERR preset\";\n    try { if (w) for (v = w[0]; v < n; v++) if (!s.videoTracks[v].isMuted()) { s.videoTracks[v].setMute(1); off.push(v); }\n      s.setInPoint(a / T); s.setOutPoint(b / T); r = s.exportAsMediaDirect(new File(out).fsName, P.fsName, 1); } catch (e) { r = \"ERR \" + e; }\n    for (k = 0; k < off.length; k++) s.videoTracks[off[k]].setMute(0); i0 = Number(i0); o0 = Number(o0); try { s.setInPoint(-400000); s.setOutPoint(-400000); if (o0 > 0) s.setOutPoint(o0); if (i0 >= 0) s.setInPoint(i0); } catch (e) {}\n    return new File(out).exists ? \"OK|\" + top + \"|\" + i0 + \"|\" + o0 : \"ERR export \" + r;\n  }\n  function safe(f) { return function () { try { return f.apply(null, arguments); } catch (e) { return \"ERR \" + e.toString() + \" #\" + e.line; } }; }\n  return { info: safe(info), grab: safe(grab), under: safe(under) };\n})(); \"OK\";\n";
+// ---- section "glass captions": the words the user writes, on glass that blurs the real picture under them
+var GLU = (function () {
+  var C = null, box, bd, tx, nd, dd, cv, g, sl, tm, say1, say2, pb, acts, tl, raf = 0, wait = false, drag = null, want = -1, IM = {}, IQ = [], snd = null, tap = -1, cur = 0, area = null, TK = 254016000000;
+  function $(t, css, x) { var e = document.createElement(t); if (css) e.style.cssText = css; if (x !== undefined) e.textContent = x; return e; }
+  var BT = 'background:#333;color:#eee;border:1px solid #555;padding:7px 8px;cursor:pointer;border-radius:4px;font:13px "Segoe UI",Tahoma;', IN = 'background:#1b1b1b;color:#eee;border:1px solid #555;padding:6px;border-radius:3px;font:13px "Segoe UI",Tahoma;box-sizing:border-box;';
+  var KD = [['frost', 'زجاج متلّج', { o: 16, b: 44, e: 35, r: 70 }], ['dark', 'زجاج غامق', { o: 42, b: 44, e: 20, r: 70 }], ['liquid', 'زجاج سايل', { o: 4, b: 6, e: 100, r: 100 }], ['color', 'زجاج بلون', { o: 38, b: 44, e: 30, r: 70 }], ['strip', 'شريط بعرض الشاشة', { o: 14, b: 50, e: 0, r: 0 }]];
+  var MD = [['lens', 'كبسولة على الكلمة اللي بتتقال'], ['col', 'لون على الكلمة اللي بتتقال'], ['word', 'الكلام بيظهر كلمة كلمة'], ['line', 'الجملة كلها مرة واحدة']], ID = [['up', 'يطلع من تحت'], ['zoom', 'يكبر'], ['open', 'يفتح من النص'], ['fade', 'يظهر بهدوء']];
+  var FN = [['OpnCairo', 'Cairo Black'], ['OpnDIN', 'DIN Black'], ['Dubai', 'Dubai'], ['Segoe UI', 'Segoe UI'], ['Tahoma', 'Tahoma']], SN = [['', 'من غير صوت'], ['Pop', 'بوب'], ['Click', 'كليك'], ['Whoosh_Soft', 'ووش هادي'], ['Light_Sweep', 'لمعة']];
+  var DEF = { k: 'frost', o: 16, b: 44, e: 35, r: 70, c: '#ffd54a', f: '#ffffff', z: 100, w: 84, x: 50, y: 80, m: 'lens', i: 'up', s: '1', font: 'OpnCairo', snd: '', n: 6, d: '' };
+  var ERR = { seq: 'افتح Sequence الأول', empty: 'مفيش فيديو تحت الـ Playhead. حطه عند أول مكان عايز فيه كابشن', preset: 'إعدادات التصدير بتاعة بريمير مش موجودة', track: 'مفيش Video Track فاضي فوق. كليك يمين على اسم التراك > Add Track وجرب تاني', other: 'انت فاتح Sequence تانية. ارجع للـ Sequence اللي فيها الكابشن', 'import': 'بريمير ما استوردش الملف. جرب تاني', place: 'الطبقة ما نزلتش، دوس Ctrl+Z وجرب تاني', none: 'مفيش كابشن زجاجي تحت الـ Playhead. حط الـ Playhead فوقه ودوس تاني' };
+  function err(r) { var k = String(r).replace('ERR ', ''); return ERR[k] || k; }
+  function note(t, e) { [say1, say2].forEach(function (m) { if (m) { m.textContent = t; m.style.color = e ? '#ff9a9a' : '#9fe0b0'; } }); }
+  function get(k, d) { try { return JSON.parse(localStorage[k]) || d; } catch (e) { return d; } }
+  var P = Object.assign({}, DEF, get('gls_set', {}));
+  function keep() { localStorage.gls_set = J(P); if (C) save(); }
+  // what was written for the last 40 caption layers, found again by the file name of the layer
+  function save() {
+    if (!C || !C.old) return; var o = get('gls_jobs', {}), n = C.old.replace(/^.*\//, '').toLowerCase();
+    o[n] = { d: Date.now(), at: C.at, f0: C.f0, txt: C.txt, L: C.L, man: C.man, P: P, old: C.old, oldS: C.oldS };
+    Object.keys(o).sort(function (a, b) { return o[b].d - o[a].d; }).slice(40).forEach(function (k) { delete o[k]; }); localStorage.gls_jobs = J(o);
+  }
+  // ---- text -> captions
+  function tc(s) { var m = /(?:(\d+):)?(\d+):(\d+)[,.](\d+)/.exec(s); return m ? (+(m[1] || 0)) * 3600 + m[2] * 60 + +m[3] + +('0.' + m[4]) : 0; }
+  function parse(s) {
+    s = s.replace(/\r/g, '');
+    if (/-->/.test(s)) {
+      var R = []; s.split(/\n\s*\n/).forEach(function (q) { var l = q.split('\n'), i = 0; while (i < l.length && l[i].indexOf('-->') < 0) i++; if (i >= l.length) return; var z = l[i].split('-->'), t = l.slice(i + 1).join(' ').replace(/<[^>]*>/g, '').trim(); if (t) R.push({ t: t, a: tc(z[0]), b: tc(z[1]) }); });
+      R.srt = 1; return R;
+    }
+    var L = [], n = +P.n || 0; s.split('\n').forEach(function (l) { var w = l.trim().split(/\s+/).filter(Boolean); if (!w.length) return; if (!n || w.length <= n) return L.push({ t: w.join(' ') }); var k = Math.ceil(w.length / n), i = 0; for (var j = 0; j < k; j++) { var e = Math.round((j + 1) * w.length / k); L.push({ t: w.slice(i, e).join(' ') }); i = e; } });
+    var len = L.map(function (c) { return c.t.length + 4; }), all = len.reduce(function (a, b) { return a + b; }, 0), T = +P.d || 0, t = 0;
+    L.forEach(function (c, i) { var d = T ? T * len[i] / all : Math.max(1, .35 + c.t.length * .068); c.a = +t.toFixed(2); t += d; c.b = +t.toFixed(2); }); return L;
+  }
+  function total(L) { return L.reduce(function (m, c) { return Math.max(m, c.b); }, 0); }
+  // ---- taking the picture under the captions from Premiere
+  function sh(ff, a, max, cb, tick) { var p = window.cep.process.createProcess.apply(window.cep.process, [ff].concat(a)); if (p.err) return cb(); var t = Date.now(), iv = setInterval(function () { var r = window.cep.process.isRunning(p.data); if (r.data && Date.now() - t < max) { if (tick) tick(); return; } clearInterval(iv); cb(); }, 250); }
+  function tmp(td) { var D = window.cep.fs.stat('D:/IT/claude_temp').err ? td : 'D:/IT/claude_temp/tsfx_track'; window.cep.fs.makedir(D); return D; }
+  function pic(o, i) { return o.tmp + '/' + o.id + '_' + ('0000' + i).slice(-5) + '.jpg'; }
+  function wipe(o) { if (!o || !o.id) return; for (var i = 0; i < o.N; i++) window.cep.fs.deleteFile(pic(o, i)); window.cep.fs.deleteFile(o.tmp + '/' + o.id + '.wav'); }
+  // pictures left behind when the panel was closed
+  function sweep(D, id) { var r = window.cep.fs.readdir ? window.cep.fs.readdir(D) : null; if (r && !r.err) r.data.forEach(function (f) { if (/^gl\d{13}[._]/.test(f) && f.indexOf(id) !== 0) window.cep.fs.deleteFile(D + '/' + f); }); }
+  function host(cb, bad) {
+    ev('TSFX.info()', function (r) {
+      if (r.indexOf('OK') !== 0) return bad(err(r)); var I = r.split('|'); if (!I[4]) return bad('برنامج ffmpeg مش موجود على الجهاز');
+      ev(TRKHOST, function () { ev(GLSHOST, function (h) { if (h !== 'OK') return bad('الجزء الخاص ببريمير ما اشتغلش: ' + h); ev('GLSH.info()', function (q) { if (q.indexOf('OK') !== 0) return bad(err(q)); cb(I, q.split('|')); }); }); });
+    });
+  }
+  // o: { at, L, txt, man, old, oldS }, need: seconds from o.at (or from the playhead)
+  function grab(o, need, cb) {
+    stop(); wait = busy = true; note('بريمير بيطلّع الفيديو اللي تحت الكابشن. ممكن يقف ثواني، ده طبيعي...'); function bad(t) { wait = busy = false; note(t, 1); }
+    host(function (I, q) {
+      if (o.sid && o.sid !== q[1]) return bad(ERR.other); o.sid = q[1]; o.W = +q[2]; o.H = +q[3]; o.tb = +q[4]; o.fps = TK / o.tb; if (o.at === undefined) o.at = Math.round(+q[5] / o.tb) * o.tb;
+      var N = Math.min(Math.ceil(Math.min(60.2, need) * o.fps - .01), Math.round((+q[6] - o.at) / o.tb)); if (N < 8) return bad(ERR.empty);
+      var D = tmp(I[6]), id = 'gl' + Date.now(), mp = D + '/' + id + '.mp4', old = C && C !== o ? C : null, prev = o.id ? { tmp: o.tmp, id: o.id, N: o.N } : null;
+      setTimeout(function () {
+        ev('GLSH.grab(' + J(String(o.at)) + ',' + J(String(o.at + N * o.tb)) + ',' + J(mp) + ',' + J(o.old || '') + ')', function (r) {
+          if (r.indexOf('OK') !== 0) return bad(err(r)); var k = Math.min(1, 960 / Math.max(o.W, o.H)), w = 2 * Math.round(o.W * k / 2), h = 2 * Math.round(o.H * k / 2), n = { tmp: D, id: id, N: N }; o.v = +r.split('|')[1];
+          sh(I[4], ['-v', 'error', '-y', '-i', mp, '-map', '0:v', '-vf', 'setpts=N/25/TB,scale=' + w + ':' + h + ':flags=area:in_color_matrix=bt709:out_color_matrix=bt601:out_range=pc', '-r', '25', '-frames:v', String(N), '-start_number', '0', '-q:v', '3', D + '/' + id + '_%05d.jpg'], 300000, function () {
+            sh(I[4], ['-v', 'error', '-y', '-i', mp, '-vn', '-ac', '1', '-ar', '22050', D + '/' + id + '.wav'], 60000, function () {
+              window.cep.fs.deleteFile(mp); while (N > 0 && window.cep.fs.stat(pic(n, N - 1)).err) N--; if (N < 5) return bad('ffmpeg ما طلعش صور الفيديو');
+              wipe(old); wipe(prev); sweep(D, id); o.tmp = D; o.id = id; o.N = N; o.ff = I[4]; o.od = I[5]; IM = {}; IQ = []; C = o; wait = busy = false; sound(); cb();
+            });
+          }, function () { var i = 0; while (i < N && !window.cep.fs.stat(pic(n, i)).err) i += 15; note('بجهز المعاينة ' + Math.min(99, Math.round(i / N * 100)) + '%'); });
+        });
+      }, 60);
+    }, bad);
+  }
+  function sound() { if (snd) snd.pause(); snd = null; var r = window.cep.fs.readFile(C.tmp + '/' + C.id + '.wav', window.cep.encoding.Base64); if (!r.err && r.data) snd = new Audio('data:audio/wav;base64,' + String(r.data).replace(/\s/g, '')); }
+  function load(i, cb) {
+    if (IM[i]) return cb(IM[i]); var r = window.cep.fs.readFile(pic(C, i), window.cep.encoding.Base64), c = C; if (r.err) return cb(null); var im = new Image();
+    im.onload = function () { if (c === C) { IM[i] = im; IQ.push(i); if (IQ.length > 80) delete IM[IQ.shift()]; } cb(im); }; im.onerror = function () { cb(null); }; im.src = 'data:image/jpeg;base64,' + String(r.data).replace(/\s/g, '');
+  }
+  // ---- preview
+  function fnt() { return '"' + P.font + '",' + (P.font.indexOf('Opn') === 0 ? '"Segoe UI",' : '') + 'Tahoma'; }
+  function show() {
+    if (!C || !cv) return; var i = cur = Math.max(0, Math.min(C.N - 1, cur)); want = i; sl.value = i; tm.textContent = (i / C.fps).toFixed(1) + ' / ' + (C.N / C.fps).toFixed(1);
+    load(i, function (im) { if (want !== i || !C || !cv) return; if (im) g.drawImage(im, 0, 0, cv.width, cv.height); area = GLD.scene(g, C.L, P, i / C.fps + .0001, im, cv.width, cv.height, fnt()); }); mark();
+  }
+  function seek(i) { cur = i; show(); }
+  function stop() {
+    if (raf) cancelAnimationFrame(raf); raf = 0; if (snd) snd.pause(); if (pb) pb.textContent = '▶';
+    if (tap >= 0) { tap = -1; if (C) { if (C.L.some(function (c) { return c.b >= 999; })) { C.L = C.keepL; note('التوقيت رجع زي ما كان، لأن فيه كابشن ما دوستش عنده', 1); } else { C.man = 1; note('اتظبط ✔ دوس ▶ تتأكد'); } C.end = 0; save(); foot(); times(); } }
+  }
+  function play(from) {
+    if (raf) return stop(); if (!C) return; if (from !== undefined || cur >= C.N - 2) cur = 0; var s = cur / C.fps, t0 = Date.now(); if (snd) { try { snd.currentTime = s; } catch (e) {} snd.play(); } pb.textContent = '⏸';
+    (function go() { raf = requestAnimationFrame(go); var t = snd && !snd.paused && snd.currentTime > 0 ? snd.currentTime : s + (Date.now() - t0) / 1000, i = Math.floor(t * C.fps); if (i >= C.N || (snd && snd.ended)) { cur = C.N - 1; stop(); return show(); } if (i !== cur) { cur = i; show(); } })();
+  }
+  function spot(e) { var r = cv.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; }
+  function down(e) { if (wait || raf) return; var p = spot(e); drag = [p[0] - P.x / 100, p[1] - P.y / 100]; e.preventDefault(); if (!area && C.L[0]) seek(Math.round((C.L[0].a + C.L[0].b) / 2 * C.fps)); }
+  function move(e) { if (!drag || !cv) return; var p = spot(e); P.x = Math.round(Math.max(3, Math.min(97, (p[0] - drag[0]) * 100)) * 2) / 2; P.y = Math.round(Math.max(3, Math.min(97, (p[1] - drag[1]) * 100)) * 2) / 2; if (Math.abs(P.x - 50) < 2) P.x = 50; show(); }
+  function up() { if (drag) { drag = null; keep(); } }
+  // ---- rendering and placing
+  function make() {
+    if (busy || wait || !C) return; stop(); if (!C.L.length) return note('اكتب كابشن واحد على الأقل', 1); var T = total(C.L); if (T > 60.05) return note(long(T), 1);
+    if (T > C.N / C.fps + .12 && !C.end) return grab(C, T + .1, function () { C.end = T > C.N / C.fps + .12 ? 1 : 0; sl.max = C.N - 1; show(); make(); });
+    var A = Math.min.apply(null, C.L.map(function (c) { return c.a; })), f0 = Math.max(0, Math.floor(A * C.fps + .01)), f1 = Math.min(C.N, Math.ceil(T * C.fps - .01)), O = C.old || ''; if (f1 - f0 < 5) return note('وقت الكابشن قصير جدا أو بره الفيديو', 1);
+    wait = busy = true; function bad(t) { wait = busy = false; note(t, 1); }
+    var a = C.at + f0 * C.tb, b = C.at + f1 * C.tb, k = Math.min(1, 1920 / Math.max(C.W, C.H)), w = 2 * Math.round(C.W * k / 2), h = 2 * Math.round(C.H * k / 2), c = document.createElement('canvas'), x, i = f0, id = 'Glass_' + Date.now(), files = [], out = C.od + '/' + id + '.mov', t0 = Date.now(), blank = ''; c.width = w; c.height = h; x = c.getContext('2d');
+    function clean() { files.forEach(function (f) { window.cep.fs.deleteFile(f); }); }
+    note('...'); host(function (I, q) {
+      if (q[1] !== C.sid) return bad(ERR.other); t0 = Date.now();
+      (function step() {
+        if (i >= f1) return pack();
+        load(i, function (im) {
+          x.setTransform(1, 0, 0, 1, 0, 0); x.globalAlpha = 1; x.clearRect(0, 0, w, h); var on = GLD.scene(x, C.L, P, i / C.fps + .0001, im, w, h, fnt()), f = C.tmp + '/' + id + '_' + ('0000' + (i - f0)).slice(-5) + '.png', d = !on && blank ? blank : c.toDataURL('image/png').split(',')[1]; if (!on) blank = d;
+          files.push(f); if (window.cep.fs.writeFile(f, d, window.cep.encoding.Base64).err) { clean(); return bad('مش قادر أكتب الملف، راجع المساحة الفاضية على الهارد'); }
+          i++; if (i % 3 === 0) { var left = (Date.now() - t0) / (i - f0) * (f1 - i) / 1000; note('بعمل الكابشن ' + Math.round((i - f0) / (f1 - f0) * 100) + '%' + (left > 4 ? ' - فاضل حوالي ' + Math.ceil(left) + ' ثانية' : '')); } setTimeout(step, 0);
+        });
+      })();
+    }, bad);
+    function pack() {
+      note('بجمع الملف...'); sh(C.ff, ['-v', 'error', '-y', '-framerate', '254016000000/' + C.tb, '-i', C.tmp + '/' + id + '_%05d.png', '-an', '-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le', '-alpha_bits', '16', '-qscale:v', '11', '-vendor', 'apl0', '-vf', 'scale=out_color_matrix=bt709:out_range=tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', out], 600000, function () {
+        clean(); if (window.cep.fs.stat(out).err) return bad('ffmpeg ما طلعش ملف'); var Z = []; if (P.snd) C.L.forEach(function (c) { var q = SFX[P.snd] || { dur: .5, hit: .05 }; if (c.a * C.fps < f1) Z.push([wav(P.snd), C.at / TK + c.a + .1 - q.hit, q.dur]); });
+        ev('TRKH.place(' + J(out) + ',' + J(String(a)) + ',' + J(String(b)) + ',' + C.v + ',' + Math.max(C.W / w, C.H / h) * 100 + ',' + J(Z) + ',' + J(O) + ',' + J(C.oldS || []) + ',' + J(C.sid) + ')', function (r) {
+          if (r.indexOf('OK') !== 0) return bad(err(r)); var q = r.split('|'); C.old = out; C.f0 = f0; C.oldS = []; (q[3] ? q[3].split(',') : []).forEach(function (s) { var p = s.split(':'), m = Z.filter(function (z) { return Math.abs(Math.max(0, z[1]) - p[1] / TK) < .06; })[0]; if (m) C.oldS.push([+p[0], +p[1], m[0]]); });
+          wait = busy = false; save(); foot(); note('تم ✔ الكابشن نزل على V' + q[1] + (O ? ' مكان القديم' : '') + (+q[2] ? '، بس مفيش Audio Track فاضي لكل الأصوات' : '') + (C.end ? ' (الكلام أطول من الفيديو، فاتقص عند آخره)' : '') + '. لو غيّرت حاجة دوس "حدّث"');
+        });
+      });
+    }
+  }
+  function long(T) { return 'الكابشن ' + Math.round(T) + ' ثانية، وأقصى حاجة 60 ثانية في المرة. اقسمه على مرتين'; }
+  // ---- controls
+  function row(t, e, p) { var r = $('div', 'display:flex;align-items:center;margin-bottom:6px'); r.appendChild($('span', 'width:104px;flex:none;font-size:12px;color:#bbb', t)); r.appendChild(e); p.appendChild(r); return r; }
+  function sel(t, k, L, p) { var e = $('select', 'flex:1;min-width:0;background:#333;color:#eee;border:1px solid #555;padding:5px'); L.forEach(function (q) { var o = $('option', '', q[1]); o.value = q[0]; e.appendChild(o); }); e.value = P[k]; e.onchange = function () { P[k] = e.value; keep(); show(); }; row(t, e, p); }
+  function num(t, k, a, b, p) { var w = $('div', 'flex:1;display:flex;align-items:center;min-width:0;direction:ltr'), e = $('input', 'flex:1;min-width:0;margin:0;padding:0'), v = $('span', 'width:34px;font-size:12px;text-align:right', P[k]); e.type = 'range'; e.min = a; e.max = b; e.value = P[k]; e.oninput = function () { P[k] = +e.value; v.textContent = e.value; show(); }; e.onchange = keep; w.appendChild(e); w.appendChild(v); row(t, w, p); }
+  function col(t, k, p) { var e = $('input', 'width:44px;height:26px;padding:1px;background:#333;border:1px solid #555;flex:none'); e.type = 'color'; e.value = P[k]; e.oninput = function () { P[k] = e.value; show(); }; e.onchange = function () { P[k] = e.value; keep(); show(); }; row(t, e, p); }
+  function fold(t, k, p) { var op = !!localStorage['gls_' + k], h = $('div', 'cursor:pointer;background:#2a2d33;padding:7px 9px;border-radius:3px;margin:6px 0;font-size:13px;color:#cfe3ff'), b = $('div'); function d() { h.textContent = (op ? '▾ ' : '◂ ') + t; b.style.display = op ? '' : 'none'; } h.onclick = function () { op = !op; if (op) localStorage['gls_' + k] = 1; else delete localStorage['gls_' + k]; d(); }; d(); p.appendChild(h); p.appendChild(b); return b; }
+  function text() {
+    if (!C) return; stop(); C.txt = tx.value; var n = parse(tx.value); C.end = 0; if (C.man && !n.srt && n.length === C.L.length) n.forEach(function (c, i) { c.a = C.L[i].a; c.b = C.L[i].b; }); else C.man = 0;
+    C.L = n; times(); save(); show(); if (total(n) > C.N / C.fps + .12) note('الكلام بقى أطول من المعاينة. عادي: البانل هيجيب باقي الفيديو لوحده وهو بينزّله');
+  }
+  function mark() { if (tl && C) [].slice.call(tl.children).forEach(function (r, i) { var c = C.L[i], t = cur / C.fps + .001; if (c) r.style.background = t >= c.a && t < c.b ? '#2d3f5f' : ''; }); }
+  function times() {
+    if (!tl) return; tl.innerHTML = ''; C.L.forEach(function (c, i) {
+      var r = $('div', 'display:flex;align-items:center;padding:3px;border-radius:3px;margin-bottom:2px'), t = $('span', 'flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;cursor:pointer', c.t); t.title = c.t; t.onclick = function () { if (wait) return; stop(); seek(Math.min(C.N - 1, Math.round((c.a + Math.min(.6, (c.b - c.a) / 2)) * C.fps))); }; r.appendChild(t);
+      ['a', 'b'].forEach(function (k) {
+        var e = $('input', IN + 'width:52px;margin-right:4px;padding:4px;flex:none;direction:ltr'); e.value = +c[k].toFixed(2); e.title = k === 'a' ? 'يبدأ عند (ثانية)' : 'ينتهي عند (ثانية)';
+        e.onchange = function () {
+          var v = parseFloat(e.value), p = C.L[i - 1], n = C.L[i + 1]; if (wait || isNaN(v) || v < 0 || (k === 'a' ? v >= c.b - .1 || (p && v <= p.a + .1) : v <= c.a + .1 || (n && v >= n.b - .1))) { e.value = c[k]; return note('الوقت ده مش مظبوط: لازم البداية قبل النهاية، وما يعدّيش على الكابشن اللي جنبه', 1); }
+          var j = k === 'a' ? p && p.b === c.a : n && n.a === c.b; c[k] = v; if (k === 'a' && p && (p.b > v || j)) p.b = v; if (k === 'b' && n && (n.a < v || j)) n.a = v; C.man = 1; C.end = 0; save(); times(); show();
+        }; r.appendChild(e);
+      }); tl.appendChild(r);
+    }); mark();
+  }
+  // the user listens and presses at the start of every caption
+  function tapGo() {
+    if (!C || wait || !C.L.length) return; var T = +(C.N / C.fps).toFixed(2);
+    if (tap < 0) { stop(); C.keepL = C.L; C.L = C.L.map(function (c) { return { t: c.t, a: 999, b: 999 }; }); C.L[0].a = 0; C.L[0].b = T; tap = 0; play(0); foot(); return note(snd ? 'دوس الزرار الأصفر مع بداية كل كابشن. الأول بدأ خلاص' : 'مفيش صوت في الجزء ده، ظبّط على الصورة. الأول بدأ خلاص'); }
+    var t = +(cur / C.fps).toFixed(2), n = C.L[tap + 1]; if (t < C.L[tap].a + .15) return; C.L[tap].b = t; if (n) { tap++; n.a = t; n.b = T; foot(); } else { stop(); show(); note('اتظبط ✔ دوس ▶ تتأكد'); }
+  }
+  function foot() {
+    if (!acts) return; acts.innerHTML = ''; say2 = null; if (tb) { tb.style.cssText = BT + 'width:100%;margin-bottom:6px' + (tap >= 0 ? ';padding:16px 8px;background:#d9a514;color:#111;font-weight:700;white-space:nowrap;overflow:hidden' : ''); tb.textContent = tap < 0 ? '🎧 ظبّط التوقيت مع الصوت' : C.L[tap + 1] ? 'دوس مع بداية: ' + C.L[tap + 1].t : 'دوس لما آخر كابشن يخلص'; }
+    var m = $('button', BT + 'width:100%;background:#2f6b45;font-weight:700;padding:10px', C.old ? '🔁 حدّث اللي على التايم لاين' : '✚ حطه على التايم لاين'); m.onclick = make; acts.appendChild(m); say2 = $('div', 'font-size:12px;margin:6px 2px 4px;line-height:1.6;min-height:19px'); acts.appendChild(say2);
+    if (C.old) { var m2 = $('button', BT + 'width:100%', '＋ ابدأ كابشن جديد'); m2.onclick = function () { if (wait || busy) return; stop(); tx.value = ''; tx.focus(); wipe(C); C = null; bd.innerHTML = ''; cv = tl = acts = say2 = tb = pb = null; note('اكتب الكابشن الجديد، وحط الـ Playhead في مكانه، ودوس الزرار الأزرق'); }; acts.appendChild(m2); }
+  }
+  var tb = null;
+  function build() {
+    bd.innerHTML = ''; tl = null; var k = 960 / Math.max(C.W, C.H); cv = $('canvas', 'width:100%;display:block;background:#000;border-radius:4px;cursor:move' + (C.H > C.W ? ';max-width:260px;margin:0 auto' : '')); cv.width = Math.round(C.W * k); cv.height = Math.round(C.H * k); g = cv.getContext('2d'); cv.onmousedown = down; cv.title = 'اسحب الكابشن لأي مكان'; bd.appendChild(cv);
+    var r = $('div', 'display:flex;align-items:center;margin:6px 0;direction:ltr'); pb = $('button', BT + 'width:38px', '▶'); pb.onclick = function () { if (!wait) play(); }; sl = $('input', 'flex:1;min-width:0;margin:0 6px;padding:0'); sl.type = 'range'; sl.min = 0; sl.max = C.N - 1; sl.oninput = function () { var v = +sl.value; stop(); seek(v); }; tm = $('span', 'font-size:12px;white-space:nowrap'); r.appendChild(pb); r.appendChild(sl); r.appendChild(tm); bd.appendChild(r);
+    var kb = $('div', 'display:flex;flex-wrap:wrap;margin:0 0 4px -4px'); KD.forEach(function (q) { var b = $('button', BT + 'flex:1 0 30%;margin:0 0 4px 4px;white-space:nowrap' + (P.k === q[0] ? ';background:#2d5fb8;border-color:#6d9be8' : ''), q[1]); b.onclick = function () { if (wait) return; stop(); P.k = q[0]; Object.assign(P, q[2]); if (q[0] === 'color' && P.c === DEF.c) P.c = '#1f7aff'; keep(); build(); show(); }; kb.appendChild(b); }); bd.appendChild(kb);
+    sel('حركة الكلام', 'm', MD, bd); col(P.k === 'color' ? 'لون الزجاج' : 'لون التمييز', 'c', bd); col('لون الكلام', 'f', bd); num('حجم الخط', 'z', 50, 200, bd);
+    var f = fold('🎚 شكل الزجاج', 'shape', bd); num('التضبيب', 'b', 0, 100, f); num('قوة اللون', 'o', 0, 90, f); num('كسر الضوء', 'e', 0, 100, f); num('لفة الأركان', 'r', 0, 100, f); num('أقصى عرض %', 'w', 25, 96, f); sel('الدخول', 'i', ID, f); sel('لمعة عند الدخول', 's', [['1', 'أيوه'], ['', 'لأ']], f);
+    var h = fold('⏱ توقيت كل كابشن', 'time', bd); tb = $('button'); tb.title = 'الفيديو هيشتغل بصوته، وانت تدوس مع بداية كل كابشن'; tb.onmousedown = function (e) { e.preventDefault(); tapGo(); }; h.appendChild(tb); tl = $('div'); h.appendChild(tl);
+    sel('الخط', 'font', FN, bd); sel('صوت مع كل كابشن', 'snd', SN, bd); acts = $('div'); bd.appendChild(acts); var ag = $('button', BT + 'width:100%;margin-top:5px;font-size:12px', '🎞 الفيديو اللي تحت اتغير؟ هاته تاني'); ag.onclick = function () { if (wait || busy || !C.L.length) return; C.end = 0; grab(C, Math.min(60, total(C.L)) + .1, function () { build(); show(); note('الفيديو اتجدد'); }); }; bd.appendChild(ag); foot(); times();
+  }
+  function ready(t) { opnFonts(function () { build(); var c = C.L[0]; seek(c ? Math.round((c.a + Math.min(.9, (c.b - c.a) * .6)) * C.fps) : 0); note(t); }); }
+  function start() {
+    if (busy || wait) return; var L = parse(tx.value); if (!L.length) { tx.focus(); return note('اكتب الكابشن الأول', 1); } if (total(L) > 60.05) return note(long(total(L)), 1);
+    grab({ L: L, txt: tx.value, man: 0, old: '', oldS: [] }, total(L) + .1, function () { C.end = total(C.L) > C.N / C.fps + .12 ? 1 : 0; ready(C.end ? '⚠️ الكلام أطول من الفيديو اللي بعد الـ Playhead، فآخره هيتقص' : 'جاهز. اسحب الكابشن لو عايز تغيّر مكانه، ودوس ▶ تشوفه'); });
+  }
+  function edit() {
+    if (busy || wait) return; wait = busy = true; function bad(t) { wait = busy = false; note(t, 1); }
+    host(function (I, q) {
+      ev('GLSH.under()', function (r) {
+        if (r.indexOf('OK') !== 0) return bad(err(r)); var z = r.split('|'), j = get('gls_jobs', {})[z[1]]; if (!j) return bad('الكابشن ده مش محفوظ عندي (اتعمل على جهاز تاني أو من زمان)');
+        Object.assign(P, j.P); tx.value = j.txt; nd.value = P.n; dd.value = P.d; wait = busy = false;
+        grab({ L: j.L, txt: j.txt, man: j.man, old: j.old, oldS: j.oldS, at: Math.round(+z[2] / +q[4] - j.f0) * +q[4] }, total(j.L) + .1, function () { C.f0 = j.f0; ready('رجعتلك الكابشن. غيّر اللي انت عايزه ودوس "حدّث"'); });
+      });
+    }, bad);
+  }
+  function init() {
+    box = $('div', 'margin:8px 0;border:1px solid #3b4d70;border-radius:5px;background:#202225'); var h = $('div', 'cursor:pointer;background:#2b3a55;padding:9px;border-radius:4px;color:#9cf;font-weight:700'), b = $('div', 'padding:8px'), op = !!localStorage.openGLS; box.appendChild(h); box.appendChild(b);
+    function d() { h.textContent = (op ? '▾ ' : '◂ ') + '🧊 كابشن زجاجي'; b.style.display = op ? '' : 'none'; } h.onclick = function () { op = !op; if (op) localStorage.openGLS = 1; else { delete localStorage.openGLS; stop(); } d(); if (op && C) show(); }; d();
+    tx = $('textarea', IN + 'width:100%;height:92px;resize:vertical;line-height:1.6;direction:rtl'); tx.placeholder = 'اكتب الكابشن هنا، كل جملة في سطر.\nأو الزق كلام ملف SRT زي ما هو.'; tx.oninput = function () { if (C && !wait) text(); }; b.appendChild(tx);
+    var r = $('div', 'display:flex;align-items:center;margin:6px 0;font-size:12px;color:#bbb'); nd = $('input', IN + 'width:40px;margin:0 6px'); nd.value = P.n; nd.title = 'السطر الأطول من كده بيتقسم. 0 = زي ما كتبت'; dd = $('input', IN + 'width:56px;margin:0 6px'); dd.value = P.d; dd.placeholder = 'تلقائي'; dd.title = 'لو عندك تعليق صوتي اكتب مدته'; r.appendChild($('span', '', 'أقصى كلمات')); r.appendChild(nd); r.appendChild($('span', 'margin-right:auto', 'مدة الكل (ثانية)')); r.appendChild(dd); b.appendChild(r);
+    nd.onchange = function () { P.n = Math.max(0, parseInt(nd.value, 10) || 0); nd.value = P.n; keep(); if (C && !wait) { C.man = 0; text(); } }; dd.onchange = function () { var v = parseFloat(dd.value); P.d = v > 0 ? Math.min(60, v) : ''; dd.value = P.d; keep(); if (C && !wait) { C.man = 0; text(); } };
+    var a = $('button', BT + 'width:100%;background:#2d5fb8;padding:10px', '🎞 هات الفيديو من عند الـ Playhead'); a.onclick = start; b.appendChild(a); var e = $('button', BT + 'width:100%;margin-top:5px;font-size:12px', '✏️ عدّل الكابشن اللي تحت الـ Playhead'); e.onclick = edit; b.appendChild(e);
+    say1 = $('div', 'font-size:12px;margin:7px 2px;line-height:1.6;color:#bbb;min-height:39px', 'اكتب الكلام، وحط الـ Playhead عند أول كابشن، ودوس الزرار الأزرق.'); b.appendChild(say1); bd = $('div'); b.appendChild(bd); window.addEventListener('mousemove', move); window.addEventListener('mouseup', up); el('l').parentNode.insertBefore(box, el('l'));
+  }
+  init(); return { get C() { return C; }, get P() { return P; }, get busy() { return wait; }, get tap() { return tap; }, get say() { return say1.textContent; }, seek: seek, make: make, start: start, show: show, edit: edit };
+})();

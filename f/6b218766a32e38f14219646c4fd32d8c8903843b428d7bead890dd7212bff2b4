@@ -1,0 +1,127 @@
+// ---- music under the talk. Pure maths, times in seconds of the timeline
+var DUCK = (function () {
+  function val(db) { return Math.pow(10, (db - 15) / 20); } // Premiere keeps a clip level as 1 = +15 dB
+  function dB(v) { return v > 1e-5 ? 20 * Math.log(v) / Math.LN10 + 15 : -85; }
+  // R: silent ranges. Talk = the rest; talk pieces closer than gap become one
+  function talk(R, a, b) { var o = [], p = a; R.forEach(function (r) { if (r[0] - p > .05) o.push([p, r[0]]); p = r[1]; }); if (b - p > .05) o.push([p, b]); return o; }
+  function join(B, gap) { var o = []; B.slice().sort(function (p, q) { return p[0] - q[0]; }).forEach(function (b) { var z = o[o.length - 1]; if (z && b[0] - z[1] < gap) z[1] = Math.max(z[1], b[1]); else o.push([b[0], b[1]]); }); return o; }
+  // how far down the music is at t: 0 = its own level, 1 = under the talk
+  function env(B, att, rel, t) { var m = 0; B.forEach(function (b) { var v = t < b[0] ? 1 - (b[0] - t) / att : t > b[1] ? 1 - (t - b[1]) / rel : 1; if (v > m) m = v; }); return m; }
+  // points for one music clip [a, b]: [time, 0..1]
+  function keys(B, a, b, att, rel) {
+    var o = []; B.forEach(function (q) { [[q[0] - att, 0], [q[0], 1], [q[1], 1], [q[1] + rel, 0]].forEach(function (k) { if (k[0] > a + .02 && k[0] < b - .02) o.push(k); }); }); var x = env(B, att, rel, a), y = env(B, att, rel, b); if (!o.length && x === 0 && y === 0) return []; o.unshift([a, x]); o.push([b, y]); return o;
+  }
+  // loudness in dB of the parts of x inside B, without the deep bass that ears hardly count
+  function loud(x, sr, t0, B, floor) {
+    var a = Math.exp(-2 * Math.PI * 180 / sr), s = 0, n = 0, h = Math.round(sr / 50); B.forEach(function (b) { var i = Math.max(1, Math.round((b[0] - t0) * sr)), e = Math.min(x.length, Math.round((b[1] - t0) * sr)), y = 0, p = 0, c = 0; for (; i < e; i++) { y = a * (y + x[i] - x[i - 1]); p += y * y; if (++c === h) { if (!floor || p / h > floor) { s += p; n += h; } p = 0; c = 0; } } }); return n ? 10 * Math.log(Math.max(s / n, 1e-3) / 1073741824) / Math.LN10 : -90;
+  }
+  return { val: val, dB: dB, talk: talk, join: join, env: env, keys: keys, loud: loud };
+})();
+
+var DCKHOST = "var DCKH = (function () {\n  function cur(sid) { var s = app.project.activeSequence; if (!s) throw new Error(\"seq\"); if (sid && String(s.sequenceID) !== String(sid)) throw new Error(\"other\"); return s; }\n  function level(c) { var i, j, m = c.components; for (i = 0; i < m.numItems; i++) { if (String(m[i].displayName) !== \"Volume\") continue; for (j = 0; j < m[i].properties.numItems; j++) if (String(m[i].properties[j].displayName) === \"Level\") return m[i].properties[j]; } return m.numItems && m[0].properties.numItems > 1 ? m[0].properties[1] : null; }\n  function clip(sid, id, start) { var t = cur(sid).audioTracks[Number(id.slice(1))]; for (var i = 0; i < t.clips.numItems; i++) if (String(t.clips[i].start.ticks) === String(start)) return t.clips[i]; throw new Error(\"moved\"); }\n  // (the stopwatch of Level is always on in Premiere, so only real keyframes count)\n  // level of every sound clip, and its keyframes when it has any\n  function levels(sid) {\n    var s = cur(sid), o = []; for (var i = 0; i < s.audioTracks.numTracks; i++) { var t = s.audioTracks[i]; for (var j = 0; j < t.clips.numItems; j++) { var c = t.clips[j], p = level(c), k = [], v = \"\", q = 0; if (p) { var K = p.isTimeVarying() ? p.getKeys() : null, n = 0; if (K) for (n = 0; n < K.length; n++) k.push(Number(p.getValueAtKey(K[n])).toFixed(5)); if (k.length) q = 1; else v = Number(p.getValue()).toFixed(6); } o.push([\"a\" + i, c.start.ticks, p ? 1 : 0, q, v, k.join(\",\")].join(\"|\")); } } return \"OK\\n\" + o.join(\"\\n\");\n  }\n  function clear(sid, id, start, base) { var p = level(clip(sid, id, start)); if (p.isTimeVarying()) p.setTimeVarying(false); p.setValue(base, true); p.setTimeVarying(true); var K = p.getKeys(); if (K && K.length) { p.setTimeVarying(false); p.setValue(base, true); } return \"OK|\" + Number(p.getValue()).toFixed(6); }\n  function open(sid, id, start) { var p = level(clip(sid, id, start)); if (p.isTimeVarying()) p.setTimeVarying(false); p.setTimeVarying(true); return \"OK\"; }\n  function speed(c) { var v = 1; try { v = Math.abs(Number(c.getSpeed())); } catch (e) {} return v > 0 ? v : 1; }\n  // keyframes live in the time of the file: on a faster clip that is (In point + time from the start) x speed\n  // K: [ticks from the start of the clip, level]\n  function add(sid, id, start, K) { var c = clip(sid, id, start), p = level(c), o = Number(c.inPoint.ticks), v = speed(c), i, t; for (i = 0; i < K.length; i++) { t = new Time(); t.ticks = String(Math.round((o + K[i][0]) * v)); p.addKey(t); p.setValueAtKey(t, K[i][1], i === K.length - 1); } return \"OK|\" + p.getKeys().length; }\n  function read(sid, id, start) { var c = clip(sid, id, start), p = level(c), K = p.getKeys(), o = Number(c.inPoint.ticks), v = speed(c), r = []; if (K) for (var i = 0; i < K.length; i++) r.push(Math.round(Number(K[i].ticks) / v - o) + \":\" + Number(p.getValueAtKey(K[i])).toFixed(6)); return \"OK|\" + r.join(\",\"); }\n  function safe(f) { return function () { try { return f.apply(null, arguments); } catch (e) { var m = e.message; if (m === \"seq\") return \"ERR seq\"; if (m === \"other\") return \"ERR other\"; if (m === \"moved\") return \"ERR moved\"; return \"ERR \" + e.toString() + \" #\" + e.line; } }; }\n  return { levels: safe(levels), clear: safe(clear), open: safe(open), add: safe(add), read: safe(read) };\n})(); \"OK\";\n";
+// ---- section "music down under the talk"
+var DCKU = (function () {
+  var $ = CUTK.$, BT = CUTK.BT, TK = 254016000000, SR = 16000, SPAN = 20, bd, say, D = null, wait = false, snd = null, big, cv, info, act, tl, ctr = 0;
+  var P = Object.assign({ under: 18, gap: 1.5, fade: .4, sens: 45 }, CUTK.get('dck_set', {}));
+  function note(t, e) { say.textContent = t; say.style.color = e ? '#ff9a9a' : '#9fe0b0'; }
+  function keep() { localStorage.dck_set = J(P); }
+  function hush() { if (snd) { snd.pause(); snd = null; } }
+  function err(r) { return /moved/.test(r) ? 'التايم لاين اتغير بعد التحليل. دوس "حلل الصوت" تاني' : CUTK.err(r); }
+  function name(id) { return 'A' + (+id.slice(1) + 1); }
+  function mmss(s) { s = Math.max(0, s); var m = Math.floor(s / 60), q = Math.floor(s - m * 60); return m + ':' + (q < 10 ? '0' : '') + q; }
+  function host(x, cb) { ev(DCKHOST, function (h) { if (h !== 'OK') return cb('ERR ' + h); ev(x, cb); }); }
+  // ---- what is ours: levels this panel made, so keyframes made by hand are never touched
+  function jobs() { return CUTK.get('dck_jobs', {}); }
+  function mine(sid, V) { var u = []; V.forEach(function (v) { if (!u.some(function (x) { return Math.abs(x - v) < .0005; })) u.push(v); }); var a = Math.max.apply(null, u), b = Math.min.apply(null, u); return (jobs()[sid] || []).filter(function (p) { var inside = u.every(function (v) { return v <= p[0] + .0005 && v >= p[1] - .0005; }); return inside && (Math.abs(a - p[0]) < .0005 || Math.abs(b - p[1]) < .0005); })[0] || null; }
+  function read(sid, o, cb, bad) {
+    host('DCKH.levels(' + J(sid) + ')', function (r) {
+      if (r.indexOf('OK') !== 0) return bad(err(r)); r.split('\n').slice(1).forEach(function (l) { var z = l.split('|'), t = o.T.filter(function (t) { return t.id === z[0]; })[0], c = t && t.C.filter(function (c) { return String(c.a) === String(+z[1]); })[0]; if (!c) return; c.st = z[1]; c.can = +z[2]; c.keys = +z[3]; c.V = z[5] ? z[5].split(',').map(Number) : []; if (!c.keys) c.base = +z[4]; else { var m = c.V.length ? mine(sid, c.V) : null; c.own = !!m; c.base = m ? m[0] : c.V.length ? Math.max.apply(null, c.V) : DUCK.val(0); } }); cb();
+    });
+  }
+  // ---- listening
+  function scan() {
+    if (wait || busy) return; hush(); wait = true; note('بقرا التايم لاين...'); function bad(t) { wait = false; note(t, 1); }
+    CUTK.host('SILH.look()', function (r) {
+      if (r.indexOf('OK|') !== 0) return bad(CUTK.err(r)); var o = SILU.parse(r), A = o.T.filter(function (t) { return t.id[0] === 'a' && t.C.length; }); if (A.length < 2) return bad(A.length ? 'محتاج الكلام على تراك والمزيكا على تراك تاني' : 'مفيش صوت على التايم لاين');
+      read(o.sid, o, function () {
+        var M = A.filter(function (t) { return SILU.loose(t); }), sel = A.filter(function (t) { return t.C.some(function (c) { return c.sel; }); })[0], linked = A.filter(function (t) { return !t.mute && t.C.some(function (c) { return c.ln > 1; }); })[0], sp = linked || (sel && M.length > 1 ? sel : null) || A.filter(function (t) { return !t.mute && M.indexOf(t) < 0; })[0] || A[0];
+        ev('TSFX.info()', function (i) { var I = i.split('|'); if (!I[4]) return bad('برنامج ffmpeg مش موجود على الجهاز'); D = { o: o, A: A, sp: sp.id, on: {}, I: I, pcm: {}, sid: o.sid, end: Math.max.apply(null, A.map(function (t) { return t.C[t.C.length - 1].b; })) / TK }; A.forEach(function (t) { D.on[t.id] = t.id !== sp.id && SILU.loose(t); }); if (!A.some(function (t) { return D.on[t.id]; })) { var x = A.filter(function (t) { return t.id !== sp.id; }).sort(function (p, q) { return len(q) - len(p); })[0]; D.on[x.id] = true; } hear(bad); });
+      }, bad);
+    });
+  }
+  function len(t) { return t.C.reduce(function (s, c) { return s + c.b - c.a; }, 0); }
+  function trk(id) { return D.o.T.filter(function (t) { return t.id === id; })[0]; }
+  function hear(bad) { // the sound of the talk track and of the chosen music tracks
+    var Q = D.A.map(function (t) { return t.id; }).filter(function (id) { return (id === D.sp || D.on[id]) && !D.pcm[id]; }), k = 0; wait = true;
+    (function next() { if (k >= Q.length) { wait = false; if (!ctr || ctr > D.end) ctr = trk(D.sp).C[0].a / TK + SPAN / 2; build(); calc(); return; } note('بسمع ' + name(Q[k]) + '...'); sound(trk(Q[k]), function (x, e) { if (!x) return bad(e); D.pcm[Q[k]] = x; k++; next(); }); })();
+  }
+  function run(a, cb) { var p = window.cep.process.createProcess.apply(window.cep.process, [D.I[4]].concat(a)); if (p.err) return cb(); function none() {} var t = Date.now(), iv = setInterval(function () { try { window.cep.process.stderr(p.data, none); } catch (e) {} var r = window.cep.process.isRunning(p.data); if (r.data && Date.now() - t < 300000) return; clearInterval(iv); cb(); }, 100); }
+  function sound(t, cb) {
+    var dir = window.cep.fs.stat('D:/IT/claude_temp').err ? D.I[6] : 'D:/IT/claude_temp/tsfx_track', id = dir + '/dck_' + Date.now(), out = new Float32Array(Math.ceil(D.end * SR) + SR), C = t.C.filter(function (c) { if (c.off) return false; if (!c.p || c.rv || !/\.[a-z0-9]{2,5}$/i.test(c.p)) { c.deaf = 1; return false; } return true; }), J1 = [], k = 0; window.cep.fs.makedir(dir); if (!C.length) return cb(null, 'مش قادر أسمع ' + name(t.id) + ' (Nested أو معكوس). حط الصوت الأصلي على التايم لاين');
+    C.forEach(function (c) { var L = (c.b - c.a) / TK, s; for (s = 0; s < L; s += 300) J1.push([c, s, Math.min(300, L - s)]); });
+    (function next() {
+      if (k >= J1.length) return cb(out); var q = J1[k++], c = q[0], f = id + '.raw', sp = c.sp, z = ''; while (sp > 2) { z += ',atempo=2'; sp /= 2; } while (sp < .5) { z += ',atempo=0.5'; sp *= 2; } if (Math.abs(sp - 1) > .001) z += ',atempo=' + sp.toFixed(5); window.cep.fs.deleteFile(f);
+      run(['-v', 'error', '-y', '-ss', ((c.i / TK + q[1]) * c.sp).toFixed(4), '-t', (q[2] * c.sp).toFixed(4), '-i', c.p, '-map', '0:a:0', '-vn', '-af', 'aresample=' + SR + ',aformat=channel_layouts=mono' + z, '-ac', '1', '-ar', String(SR), '-f', 's16le', f], function () {
+        var r = window.cep.fs.readFile(f, window.cep.encoding.Base64); window.cep.fs.deleteFile(f); if (r.err || !r.data) return cb(null, 'مش قادر أقرا الصوت من: ' + c.p.replace(/^.*\//, '')); var s = atob(String(r.data).replace(/\s/g, '')), n = s.length >> 1, at = Math.round((c.a / TK + q[1]) * SR), m = Math.round(q[2] * SR), g = Math.pow(10, DUCK.dB(c.base) / 20); for (var i = 0; i < n && i < m && at + i < out.length; i++) { var v = s.charCodeAt(2 * i) | s.charCodeAt(2 * i + 1) << 8; out[at + i] = (v > 32767 ? v - 65536 : v) * g; } next();
+      });
+    })();
+  }
+  // ---- how much
+  function calc() {
+    if (!D) return; hush(); var x = D.pcm[D.sp], G = trk(D.sp).C.filter(function (c) { return !c.off && !c.deaf; }).map(function (c) { return { a: c.a / TK, b: c.b / TK, L: SILD.levels(x.subarray(Math.round(c.a / TK * SR), Math.round(c.b / TK * SR)), SR) }; }), thr = SILD.line(G.map(function (g) { return g.L; }), P.sens), B = [], att = P.fade, rel = P.fade * 1.5;
+    G.forEach(function (g) { DUCK.talk(SILD.find(g.L, thr, { min: .3, pad: .06 }).map(function (r) { return [g.a + r[0], g.a + r[1]]; }), g.a, g.b).forEach(function (b) { B.push(b); }); });
+    D.raw = DUCK.join(B, .01); D.B = DUCK.join(B, Math.max(P.gap, att + rel + .3)); D.att = att; D.rel = rel; D.S = DUCK.loud(x, SR, 0, D.raw, 0); D.M = [];
+    D.A.forEach(function (t) { if (!D.on[t.id] || t.id === D.sp) return; t.C.forEach(function (c) { if (c.off || c.deaf || !c.can) return; var a = c.a / TK, b = c.b / TK, W = D.raw.map(function (q) { return [Math.max(a, q[0]), Math.min(b, q[1])]; }).filter(function (q) { return q[1] - q[0] > .1; }), m = W.length ? DUCK.loud(D.pcm[t.id], SR, 0, W, 0) : -90, r = W.length ? Math.max(0, Math.min(40, m - (D.S - P.under))) : 0; D.M.push({ t: t, c: c, a: a, b: b, m: m, r: r, by: c.keys && !c.own, K: r >= .5 ? DUCK.keys(D.B, a, b, att, rel) : [] }); }); }); show();
+  }
+  function todo() { return D.M.filter(function (m) { return m.K.length && !m.by && !m.t.lock; }); }
+  function show() {
+    if (!D || !cv) return; var W = todo(), by = D.M.filter(function (m) { return m.by; }).length, lk = D.M.filter(function (m) { return m.t.lock; }).length, r = W.map(function (m) { return Math.round(m.r); }).sort(function (a, b) { return a - b; }), t = '';
+    if (!D.M.length) t = 'علّم على تراك المزيكا'; else if (W.length) t = 'المزيكا هتوطى ' + (r[0] === r[r.length - 1] ? r[0] : 'من ' + r[0] + ' لـ ' + r[r.length - 1]) + ' ديسيبل وقت الكلام، وترجع لوحدها في السكوت'; else if (!by && !lk) t = D.raw.length ? 'المزيكا واطية كفاية تحت الكلام، مش محتاجة خفض' : 'ما سمعتش كلام على التراك ده';
+    if (by) t += (t ? '. ' : '') + by + ' كليب عليه كيفريمات صوت انت عاملها، فهسيبه زي ما هو'; if (lk) t += (t ? '. ' : '') + 'تراك المزيكا مقفول، افتح القفل الأول'; info.textContent = t; act.disabled = !W.length; act.style.opacity = W.length ? 1 : .5; draw(big, 0, D.end); draw(cv, ctr - SPAN / 2, ctr + SPAN / 2);
+  }
+  function draw(c, t0, t1) {
+    var g = c.getContext('2d'), w = c.width, h = c.height, k = w / (t1 - t0), x = D.pcm[D.sp], i; g.fillStyle = '#111'; g.fillRect(0, 0, w, h); g.fillStyle = 'rgba(80,130,220,.22)'; D.B.forEach(function (b) { g.fillRect((b[0] - t0) * k, 0, (b[1] - b[0]) * k, h); });
+    function wave(p, col, f) { g.fillStyle = col; for (i = 0; i < w; i += 2) { var a = Math.round((t0 + i / k) * SR), e = Math.round((t0 + (i + 2) / k) * SR), st = Math.max(1, Math.floor((e - a) / 60)), m = 0; for (var j = a; j < e; j += st) if (j >= 0 && j < p.length && Math.abs(p[j]) > m) m = Math.abs(p[j]); m = Math.min(1, m / 32768 * f(t0 + (i + 1) / k)); var y = Math.pow(m, .6) * h * .48; if (y > .5) g.fillRect(i, h / 2 - y, 2, 2 * y); } }
+    D.M.forEach(function (m) { var go = m.K.length && !m.by; wave(D.pcm[m.t.id], 'rgba(255,190,70,.6)', function (t) { return t < m.a || t > m.b ? 0 : go ? Math.pow(10, -m.r * DUCK.env(D.B, D.att, D.rel, t) / 20) : 1; }); }); wave(x, 'rgba(111,177,255,.75)', function () { return 1; });
+    if (c === big) { g.strokeStyle = '#ffd54a'; g.lineWidth = 3; g.strokeRect((ctr - SPAN / 2 - t0) * k, 1, SPAN * k, h - 2); } else { g.fillStyle = '#aaa'; g.font = '20px Tahoma'; for (var s = Math.ceil(t0 / 5) * 5; s < t1; s += 5) if (s >= 0) { g.fillRect((s - t0) * k, h - 8, 2, 8); g.fillText(mmss(s), (s - t0) * k + 5, h - 4); } }
+  }
+  function mix(on) { // 20 seconds, the way they will sound
+    var a = Math.max(0, Math.round((ctr - SPAN / 2) * SR)), n = Math.min(SPAN * SR, D.pcm[D.sp].length - a), o = new Float32Array(n), i; for (i = 0; i < n; i++) o[i] = D.pcm[D.sp][a + i]; D.M.forEach(function (m) { var p = D.pcm[m.t.id], go = on && m.K.length && !m.by, g = 1; for (i = 0; i < n; i++) { var t = (a + i) / SR; if (t < m.a || t > m.b) continue; if (go && i % 64 === 0) g = Math.pow(10, -m.r * DUCK.env(D.B, D.att, D.rel, t) / 20); o[i] += p[a + i] * g; } }); return o;
+  }
+  function listen(on) {
+    var was = snd && snd.on === on; hush(); if (was || !D || wait) return; var x = mix(on), n = x.length, d = new DataView(new ArrayBuffer(44 + n * 2)), i; function s(o, v) { for (var j = 0; j < v.length; j++) d.setUint8(o + j, v.charCodeAt(j)); } s(0, 'RIFF'); d.setUint32(4, 36 + n * 2, true); s(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, SR, true); d.setUint32(28, SR * 2, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); s(36, 'data'); d.setUint32(40, n * 2, true); for (i = 0; i < n; i++) d.setInt16(44 + i * 2, Math.max(-32768, Math.min(32767, x[i])), true);
+    snd = new Audio(URL.createObjectURL(new Blob([d.buffer], { type: 'audio/wav' }))); snd.on = on; snd.onended = function () { snd = null; }; snd.play();
+  }
+  // ---- writing the keyframes
+  function go() {
+    if (!D || wait || busy) return; hush(); var W = todo(), sid = J(D.sid), i = 0, N = 0; if (!W.length) return; wait = busy = true; function bad(t) { wait = busy = false; note(t, 1); } function run1(x, cb) { ev(x, function (r) { if (r.indexOf('OK') !== 0) return bad(err(r)); cb(r); }); }
+    note('بتأكد إن التايم لاين ما اتغيرش...'); CUTK.host('SILH.look()', function (r) {
+      if (r.indexOf('OK|') !== 0) return bad(CUTK.err(r)); var q = SILU.parse(r); if (q.sid !== D.sid) return bad(CUTK.err('ERR other')); function sig(o) { return J(o.T.filter(function (t) { return t.id === D.sp || D.on[t.id]; }).map(function (t) { return [t.id, t.C.map(function (c) { return [c.a, c.b, c.i]; })]; })); } if (sig(q) !== sig(D.o)) return bad(err('moved'));
+      var j = jobs(), l = j[D.sid] || []; W.forEach(function (m) { m.lo = DUCK.val(DUCK.dB(m.c.base) - m.r); if (!l.some(function (p) { return Math.abs(p[0] - m.c.base) < 1e-5 && Math.abs(p[1] - m.lo) < 1e-5; })) l.push([m.c.base, m.lo]); }); j[D.sid] = l.slice(-60); localStorage.dck_jobs = J(j); host('"OK"', function (h) { if (h !== 'OK') return bad(err(h)); one(); });
+    });
+    function one() {
+      if (i >= W.length) { wait = busy = false; W.forEach(function (m) { m.c.keys = 1; m.c.own = true; }); foot(); return note('تم ✔ المزيكا بتوطى لوحدها وقت الكلام (' + N + ' كيفريم على ' + W.length + ' كليب). لو غيّرت حاجة دوس تاني وهيتحدّث'); }
+      var m = W[i], at = J(m.t.id) + ',' + J(m.c.st), tb = D.o.tb, K = [], db0 = DUCK.dB(m.c.base); m.K.forEach(function (k) { var x = Math.max(0, Math.min(m.c.b - m.c.a, Math.round(k[0] * TK / tb) * tb - m.c.a)); if (K.length && x <= K[K.length - 1][0]) return; K.push([x, k[1] === 0 ? m.c.base : k[1] === 1 ? m.lo : DUCK.val(db0 - m.r * k[1])]); }); m.sent = K; var p = 0;
+      run1('DCKH.open(' + sid + ',' + at + ')', function part() { if (p >= K.length) return check(); note('بكتب الكيفريمات... ' + Math.round((i + p / K.length) / W.length * 100) + '%'); var q = K.slice(p, p + 30); p += 30; run1('DCKH.add(' + sid + ',' + at + ',' + J(q) + ')', part); });
+      function check() { run1('DCKH.read(' + sid + ',' + at + ')', function (r) { var R = r.slice(3).split(',').map(function (s) { var z = s.split(':'); return [+z[0], +z[1]]; }), ok = R.length === K.length && R.every(function (z, n) { return Math.abs(z[0] - K[n][0]) < D.o.tb && Math.abs(z[1] - K[n][1]) < .002; }); if (!ok) return bad('راجعت الكيفريمات على ' + name(m.t.id) + ' ولقيتها مش مظبوطة. دوس "شيل الخفض" وجرب تاني'); N += K.length; i++; one(); }); }
+    }
+  }
+  function off() {
+    if (wait || busy) return; hush(); wait = true; function bad(t) { wait = false; note(t, 1); } CUTK.host('SILH.look()', function (r) { if (r.indexOf('OK|') !== 0) return bad(CUTK.err(r)); var o = SILU.parse(r); read(o.sid, o, function () { var Q = []; o.T.forEach(function (t) { if (t.id[0] === 'a') t.C.forEach(function (c) { if (c.own) Q.push([t.id, c]); }); }); if (!Q.length) return bad('مفيش خفض عامله البانل على الـ Sequence دي'); var i = 0; (function next() { if (i >= Q.length) { wait = false; if (D && D.sid === o.sid) D.M.forEach(function (m) { if (m.c.own) { m.c.own = false; m.c.keys = 0; } }); foot(); return note('تم ✔ المزيكا رجعت لمستواها الأصلي'); } var q = Q[i++]; ev('DCKH.clear(' + J(o.sid) + ',' + J(q[0]) + ',' + J(q[1].st) + ',' + q[1].base + ')', function (r) { if (r.indexOf('OK') !== 0) return bad(err(r)); next(); }); })(); }, bad); });
+  }
+  // ---- controls
+  function num(t, k, a, b, st, u, p) { var r = $('div', 'display:flex;align-items:center;margin-bottom:6px'), e = $('input', 'flex:1;min-width:0;margin:0;padding:0;direction:ltr'), v = $('span', 'width:46px;font-size:12px;text-align:left;direction:ltr', P[k] + u); r.appendChild($('span', 'width:128px;flex:none;font-size:12px;color:#bbb', t)); e.type = 'range'; e.min = a; e.max = b; e.step = st; e.value = P[k]; e.oninput = function () { P[k] = +e.value; v.textContent = e.value + u; }; e.onchange = function () { keep(); if (D && !wait) calc(); }; r.appendChild(e); r.appendChild(v); p.appendChild(r); }
+  function build() {
+    bd.innerHTML = ''; var r = $('div', 'display:flex;align-items:center;margin:4px 0 8px'), s = $('select', 'flex:1;min-width:0;background:#333;color:#eee;border:1px solid #555;padding:5px'); D.A.forEach(function (t) { var o = $('option', '', name(t.id) + ': ' + t.C[0].n + (t.C.length > 1 ? ' + ' + (t.C.length - 1) : '')); o.value = t.id; s.appendChild(o); }); s.value = D.sp; function again() { hear(function (t) { wait = false; note(t, 1); }); }
+    s.onchange = function () { if (wait) { s.value = D.sp; return; } var old = D.sp; D.sp = s.value; D.on[D.sp] = false; if (!D.A.some(function (t) { return D.on[t.id]; })) D.on[old] = true; again(); }; r.appendChild($('span', 'width:80px;flex:none;font-size:12px;color:#bbb', 'تراك الكلام')); r.appendChild(s); bd.appendChild(r);
+    bd.appendChild($('div', 'font-size:12px;color:#bbb;margin-bottom:4px', 'تراكات المزيكا اللي هتوطى:')); tl = $('div', 'display:flex;flex-wrap:wrap;margin-bottom:6px;direction:ltr'); D.A.forEach(function (t) { if (t.id === D.sp) return; var l = $('label', 'display:flex;align-items:center;font-size:13px;margin:0 12px 5px 0;cursor:pointer'), e = $('input', 'width:auto;margin:0 5px 0 0'); e.type = 'checkbox'; e.checked = !!D.on[t.id]; e.onchange = function () { if (wait) { e.checked = !e.checked; return; } D.on[t.id] = e.checked; again(); }; l.title = t.C[0].n; l.appendChild(e); l.appendChild($('span', '', name(t.id) + ' ' + t.C[0].n.slice(0, 18) + (t.lock ? ' 🔒' : ''))); tl.appendChild(l); }); bd.appendChild(tl);
+    big = $('canvas', 'width:100%;height:34px;display:block;cursor:pointer;margin-bottom:4px'); big.width = 960; big.height = 90; big.onmousedown = function (e) { var q = big.getBoundingClientRect(); ctr = Math.max(SPAN / 2, (e.clientX - q.left) / q.width * D.end); hush(); show(); }; bd.appendChild(big); cv = $('canvas', 'width:100%;height:90px;display:block;border-radius:3px'); cv.width = 960; cv.height = 240; bd.appendChild(cv);
+    bd.appendChild($('div', 'font-size:11px;color:#999;line-height:1.6;margin:3px 0 6px', 'الأزرق الكلام، والأصفر المزيكا بعد الخفض. دوس على الشريط الصغير تروح لجزء تاني.')); var u = $('div', 'display:flex;margin-bottom:8px'); [['▶ قبل', false], ['▶ بعد الخفض', true]].forEach(function (z, i) { var b = $('button', BT + 'flex:1;' + (i ? 'margin-right:5px' : ''), z[0]); b.onclick = function () { listen(z[1]); }; u.appendChild(b); }); bd.appendChild(u);
+    info = $('div', 'font-size:13px;font-weight:700;margin:4px 0 8px;line-height:1.6;color:#ffe08a'); bd.appendChild(info); num('المزيكا أوطى من الكلام', 'under', 6, 36, 1, 'dB', bd); num('ترجع بعد سكوت', 'gap', 1, 8, .5, 'ث', bd); num('نعومة النزول والطلوع', 'fade', .1, 1.5, .1, 'ث', bd); num('حساسية سماع الكلام', 'sens', 0, 100, 5, '%', bd);
+    act = $('button', BT + 'width:100%;background:#2f6b45;font-weight:700;padding:10px'); act.onclick = go; bd.appendChild(act); foot(); note('اسمع "بعد الخفض"، ولو تمام دوس الزرار الأخضر');
+  }
+  function foot() { if (act && D) act.textContent = D.M && D.M.some(function (m) { return m.c.own; }) ? '🎚 حدّث الخفض' : '🎚 وطّي المزيكا تحت الكلام'; }
+  var b = CUTK.section('openDCK', '🎚 خفض المزيكا تحت الكلام'), a = $('button', BT + 'width:100%;background:#2d5fb8;padding:10px', '🎧 حلل الصوت'); a.onclick = scan; b.appendChild(a); var x = $('button', BT + 'width:100%;margin-top:5px;font-size:12px', '↩ شيل الخفض ورجّع المزيكا زي ما كانت'); x.onclick = off; b.appendChild(x);
+  say = $('div', 'font-size:12px;margin:7px 2px;line-height:1.6;color:#bbb;min-height:19px;word-break:break-word', 'حط الكلام على تراك والمزيكا على تراك تاني، ودوس "حلل الصوت". مفيش حاجة بتتغير قبل ما توافق.'); b.appendChild(say); bd = $('div'); b.appendChild(bd);
+  return { get D() { return D; }, get P() { return P; }, get busy() { return wait; }, get say() { return say.textContent; }, get info() { return info && info.textContent; }, scan: scan, go: go, off: off, calc: calc, mix: mix, listen: listen, get snd() { return snd; } };
+})();

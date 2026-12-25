@@ -1,0 +1,170 @@
+// ---- zoom on the words that matter. Pure maths, times in seconds of the timeline
+var ZOOM = (function () {
+  function set(s) { var o = {}; s.split(' ').forEach(function (w) { o[nz(w)] = 1; }); return o; }
+  function nz(w) { return String(w).replace(/[\u064b-\u0652\u0640]/g, '').replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/^[^\w\u0600-\u06ff]+|[^\w\u0600-\u06ff%٪]+$/g, '').replace(/[؟،؛]/g, '').toLowerCase(); }
+  // words that usually carry the point of a sentence, and small words that never do
+  var STRONG = set('اهم مهم مهمه لازم ضروري خطير خطر ممنوع اوعي اوعى احسن افضل اقوى اقوي اكبر اسرع ارخص اعلى اعلي اكثر اكتر اقل اول اخر مجانا ببلاش خصم عرض عروض جديد جديده سر اسرار غلط غلطه اخطاء صح مستحيل ابدا دايما فورا حالا النهارده حقيقي حقيقه مشكله مشاكل حل حلول السبب نتيجه فلوس مليون مليار الف ميه ضمان فرصه نجاح ناجح فشل خساره مكسب ربح وفر توفير سهل صعب بسرعه انتبه ركز تخيل صدمه مفاجاه حصري الوحيد اتصل احجز اشترك تابعنا ابعت كلمنا سجل محدش مفيش فرق مختلف مميز ذكي احتراف محترف');
+  var WEAK = set('ال بالنسبه بالنسبة جدا دلوقتي فعلا طبعا بالظبط اكيد كله كلها يبقى يبقي هيبقى هيبقي بيبقى بيبقي تبقى تبقي بيكون خلاص كمان خليني خد بالك واخد يعني اني اننا ولو فال ليهم لهم معاك معاه في فى على علي من عن ان انا انت انتي احنا هو هي هم ده دي دول مع الى الي او ولا مش ما يا كل اي هل لو لما بس اللي عشان علشان لكن ولكن يعني بين هنا هناك كان كانت يكون تكون ليه ازاي ايه مين فين امتى كده كدا برضه بقى بقي طب طيب اه ايوه لا لان لانك انك انه انها فيه فيها ليك ليها له لها بيه بيها عليه عليها منه منها عندك عندنا وفي ومن وعلى ومع وده ودي وهو وهي انه بدل غير زي ممكن حاجه حد واحد هيكون بيكون and the of a to in is');
+  function digit(w) { return /[0-9\u0660-\u0669%٪]/.test(w); }
+  function stem(w) { return w.replace(/^(?:و|ف)?(?:ال|بال|لل|ب|ل)(?=[\u0600-\u06ff]{3})/, ''); }
+  // captions {t, a, b, w} -> single words. A corrected caption keeps the time of its words when their number did not change
+  function words(L) {
+    var o = []; L.forEach(function (c, k) { var x = c.t.split(/\s+/).filter(Boolean), n = x.length, same = c.w && c.w.length === n, a = c.w ? c.w[0][0] : c.a, b = c.w ? c.w[c.w.length - 1][1] : c.b, all = 0, p = 0; x.forEach(function (w) { all += w.length + 1; }); x.forEach(function (w, i) { var s = same ? c.w[i][0] : a + (b - a) * p / all; p += w.length + 1; o.push({ t: w, a: s, b: same ? c.w[i][1] : a + (b - a) * p / all, l: k }); }); }); o.sort(function (p, q) { return p.a - q.a; }); return o;
+  }
+  // where the sentence of each word begins and ends: a pause, a full stop, or a caption end after a long time
+  function phrases(W) { var s = 0, n = 0; W.forEach(function (w, i) { var q = W[i + 1]; w.p = n; if (!q || q.a - w.b > .35 || /[.!?؟…]$/.test(w.t) || (q.l !== w.l && q.a - W[s].a > 2.6)) { for (var k = s; k <= i; k++) { W[k].pa = W[s].a; W[k].pb = w.b; W[k].i0 = s; } s = i + 1; n++; } }); return W; }
+  // how strongly each word was said: its loudness against the 4 seconds around it. S 16-bit sound at t0
+  function loud(W, S, sr, t0) {
+    if (!S) return; var h = Math.round(sr / 50), E = [], i, k, e; for (i = 0; i + h <= S.length; i += h) { e = 0; for (k = i; k < i + h; k++) e += S[k] * S[k]; E.push(10 * Math.log(e / h + 1) / Math.LN10); }
+    W.forEach(function (w) { var a = Math.max(0, Math.round((w.a - t0) * 50)), b = Math.max(a + 2, Math.round((w.b - t0) * 50)), z = E.slice(a, b).sort(function (x, y) { return y - x; }), r = E.slice(Math.max(0, a - 100), b + 100).sort(function (x, y) { return y - x; }); w.db = z.length && r.length ? z[Math.floor(z.length * .25)] - r[Math.floor(r.length * .35)] : 0; });
+  }
+  function score(W) {
+    W.forEach(function (w, i) {
+      var n = nz(w.t), s = 0, len = n.replace(/^ال/, '').length, d = w.b - w.a; w.why = ''; if (!n) { w.s = -9; return; } if (digit(w.t)) { s += 3; w.why = 'رقم'; } else if (STRONG[n] || STRONG[stem(n)]) { s += 2.4; w.why = 'كلمة قوية'; } else if (/^[a-z]{2,}/i.test(n) && !WEAK[n]) { s += 1; w.why = 'مصطلح'; }
+      if (WEAK[n]) s -= 3; else s += Math.min(1, Math.max(0, len - 3) * .25); s += Math.max(-1.5, Math.min(2.2, (w.db || 0) * .45)); if ((w.db || 0) > 3 && !w.why) w.why = 'صوتها أعلى'; if (!WEAK[n]) s += Math.max(0, Math.min(1.2, (d / (len + 1) - .085) * 14)); var pr = W[i - 1]; if (pr && w.a - pr.b > .3 && !WEAK[n]) s += .5; if (/[؟?!]$/.test(w.t)) s += .5; if (!w.why && s > 0) w.why = 'أبرز كلمة في الجملة'; w.s = s;
+    }); return W;
+  }
+  // the best words, not closer than the density allows. perMin: zooms in a minute of talk
+  function choose(W, perMin, hold) {
+    if (!W.length) return []; var T = 0, i; W.forEach(function (w) { if (w.i0 !== undefined && W[w.i0] === w) T += w.pb - w.pa; }); var n = Math.max(1, Math.round(T / 60 * perMin)), gap = Math.max(1.6, 60 / perMin * .45), o = [], Q = W.map(function (w, i) { return i; }).sort(function (a, b) { return W[b].s - W[a].s || a - b; });
+    for (i = 0; i < Q.length && o.length < n; i++) { var w = W[Q[i]]; if (w.s <= .2) break; if (o.every(function (k) { return Math.abs(W[k].a - w.a) >= gap && W[k].p !== w.p; })) o.push(Q[i]); } return o.sort(function (a, b) { return a - b; });
+  }
+  // on: indexes of chosen words -> zooms [from, to]. A zoom lasts to the end of the sentence, at least .8 s, at most max
+  function zooms(W, on, P) {
+    var o = []; on.forEach(function (k, j) { var w = W[k], q = W[on[j + 1]], n = null, i, s = Math.max(0, w.a - .06), e = Math.min(w.pb + .12, s + P.max); if (e - s < .8) e = s + .8; for (i = k + 1; i < W.length; i++) if (W[i].a > w.pb) { n = W[i]; break; } if (n && e > n.a) e = Math.max(n.a, s + .8); if (q) e = Math.min(e, Math.max(s + .3, q.a - .06)); var z = o[o.length - 1]; if (z && s - z.e < (P.m === 'soft' ? P.t * 2 + .15 : .35)) { z.e = e; z.k.push(k); return; } o.push({ s: s, e: e, k: [k] }); }); return o;
+  }
+  // a zoom that begins or ends almost at a cut goes to the cut itself, where the eye does not see the jump
+  function snap(Z, C, near) { return Z.map(function (z) { var s = z.s, e = z.e; C.forEach(function (c) { if (Math.abs(c.a - z.s) < near) s = c.a; if (Math.abs(c.b - z.s) < near && !C.some(function (d) { return Math.abs(d.a - c.b) < .02; })) s = z.s; if (Math.abs(c.b - z.e) < near) e = c.b; else if (Math.abs(c.a - z.e) < near && c.a > s) e = c.a; }); return { s: s, e: Math.max(e, s + .2), k: z.k }; }); }
+  function ease(x) { return x * x * (3 - 2 * x); }
+  // keyframes of one clip c {a, b}: [frame from its start, 0..1]. f = length of a frame. Straight lines only: Premiere 2021 takes no hold key from a panel, and its curves move position and scale at different speeds
+  function keys(Z, c, P, f) {
+    var N = Math.round((c.b - c.a) / f), o = [], hit = 0; function put(t, v) { t = Math.round(t); if (t < 0 || t > N) return; var z = o[o.length - 1]; if (z && z[0] >= t) { if (z[0] === t) z[1] = v; return; } o.push([t, v]); }
+    Z.forEach(function (z) {
+      var s = Math.round((z.s - c.a) / f), e = Math.round((z.e - c.a) / f), r = Math.max(2, Math.round(P.t / f)), i, n = Math.min(5, r); if (e <= 0 || s >= N) return; hit = 1;
+      if (P.m === 'slow') { var at = function (t) { return (t - s) / Math.max(1, e - s); }; if (s > 0) { put(0, 0); put(s, 0); } else put(0, at(0)); if (e < N) { put(e, 1); put(e + 1, 0); } else put(N, at(N)); return; }
+      if (s <= 0) put(0, 1); else if (P.m === 'soft') { var s0 = Math.max(0, s - Math.round(r * .4)); put(0, 0); for (i = 0; i <= n; i++) put(s0 + r * i / n, ease(i / n)); } else { put(0, 0); put(s - 1, 0); put(s, 1); }
+      if (e >= N) { put(N, 1); return; } if (P.m === 'soft') { var e0 = Math.min(e, N - r); if (e0 > (o.length ? o[o.length - 1][0] : 0)) for (i = 0; i <= n; i++) put(e0 + r * i / n, 1 - ease(i / n)); else put(N, 1); } else { put(e - 1, 1); put(e, 0); }
+    }); if (!hit) return []; return o;
+  }
+  function at(K, t) { if (!K.length) return 0; if (t <= K[0][0]) return K[0][1]; for (var i = 1; i < K.length; i++) if (t <= K[i][0]) return K[i - 1][1] + (K[i][1] - K[i - 1][1]) * (t - K[i - 1][0]) / (K[i][0] - K[i - 1][0]); return K[K.length - 1][1]; }
+  // scale and position for amount v: the point F of the frame does not move. P0 = position before
+  function pose(v, s0, P0, F, z) { var r = 1 + v * z / 100; return { s: s0 * r, x: F[0] + (P0[0] - F[0]) * r, y: F[1] + (P0[1] - F[1]) * r }; }
+  return { nz: nz, words: words, phrases: phrases, loud: loud, score: score, choose: choose, zooms: zooms, snap: snap, keys: keys, at: at, pose: pose };
+})();
+
+var ZOMHOST = "var ZOMH = (function () {\n  function cur(sid) { var s = app.project.activeSequence; if (!s) throw new Error(\"seq\"); if (sid && String(s.sequenceID) !== String(sid)) throw new Error(\"other\"); return s; }\n  function motion(c) { for (var i = 0; i < c.components.numItems; i++) if (String(c.components[i].matchName) === \"AE.ADBE Motion\") return c.components[i]; return null; }\n  function clip(sid, id, start) { var t = cur(sid).videoTracks[Number(id.slice(1))]; for (var i = 0; i < t.clips.numItems; i++) if (String(t.clips[i].start.ticks) === String(start)) return t.clips[i]; throw new Error(\"moved\"); }\n  function speed(c) { var v = 1; try { v = Math.abs(Number(c.getSpeed())); } catch (e) {} return v > 0 ? v : 1; }\n  // keyframes live in the time of the file: (In point + time from the start) x speed\n  function list(c, p, pos) { var o = [], K = p.isTimeVarying() ? p.getKeys() : null, a = Number(c.inPoint.ticks), v = speed(c); if (K) for (var i = 0; i < K.length; i++) { var x = p.getValueAtKey(K[i]); o.push(Math.round(Number(K[i].ticks) / v - a) + \":\" + (pos ? Number(x[0]).toFixed(6) + \":\" + Number(x[1]).toFixed(6) : Number(x).toFixed(4))); } return o.join(\",\"); }\n  function one(c) { var m = motion(c); if (!m) return c.start.ticks + \"|0\"; var P = m.properties, q = P[0].getValue(), u = 1; try { u = P[3].getValue() ? 1 : 0; } catch (e) {} return [c.start.ticks, 1, Number(P[1].getValue()).toFixed(4), Number(q[0]).toFixed(6), Number(q[1]).toFixed(6), u, list(c, P[1], false), list(c, P[0], true)].join(\"|\"); }\n  function read(sid, id) { var t = cur(sid).videoTracks[Number(id.slice(1))], o = []; for (var j = 0; j < t.clips.numItems; j++) o.push(one(t.clips[j])); return \"OK\\n\" + o.join(\"\\n\"); }\n  function check(sid, id, start) { return \"OK\\n\" + one(clip(sid, id, start)); }\n  function clear(sid, id, start, s0, x, y) { var P = motion(clip(sid, id, start)).properties; if (P[1].isTimeVarying()) P[1].setTimeVarying(false); if (P[0].isTimeVarying()) P[0].setTimeVarying(false); P[1].setValue(s0, true); P[0].setValue([x, y], true); return \"OK\"; }\n  function open(sid, id, start, s0, x, y, pos) { var r = clear(sid, id, start, s0, x, y), P = motion(clip(sid, id, start)).properties; P[1].setTimeVarying(true); if (pos) P[0].setTimeVarying(true); return r; }\n  // K: [ticks from the start of the clip, scale, x, y]\n  function add(sid, id, start, K, pos) { var c = clip(sid, id, start), P = motion(c).properties, a = Number(c.inPoint.ticks), v = speed(c), i, t; for (i = 0; i < K.length; i++) { t = new Time(); t.ticks = String(Math.round((a + K[i][0]) * v)); P[1].addKey(t); P[1].setValueAtKey(t, K[i][1], i === K.length - 1); if (pos) { P[0].addKey(t); P[0].setValueAtKey(t, [K[i][2], K[i][3]], i === K.length - 1); } } return \"OK\"; }\n  function safe(f) { return function () { try { return f.apply(null, arguments); } catch (e) { var m = e.message; if (m === \"seq\") return \"ERR seq\"; if (m === \"other\") return \"ERR other\"; if (m === \"moved\") return \"ERR moved\"; return \"ERR \" + e.toString() + \" #\" + e.line; } }; }\n  return { read: safe(read), check: safe(check), clear: safe(clear), open: safe(open), add: safe(add) };\n})(); \"OK\";\n";
+// ---- section "zoom on the talk". The words come from the captions section, the zoom is ordinary Motion keyframes on the clip
+var ZOMU = (function () {
+  var $ = CUTK.$, BT = CUTK.BT, TK = 254016000000, bd, say, D = null, wait = false, cv, g, im = null, box, info, act, pb, tm, mk, snd = null, raf = 0, cur = 0;
+  var P = Object.assign({ per: 8, z: 18, m: 'punch', t: .3, max: 3 }, CUTK.get('zom_set', {}));
+  function note(t, e) { say.textContent = t; say.style.color = e ? '#ff9a9a' : '#9fe0b0'; }
+  function keep() { localStorage.zom_set = J(P); }
+  function err(r) { return /moved/.test(r) ? 'التايم لاين اتغير بعد ما سمعت الكلام. دوس الزرار الأزرق تاني' : CUTK.err(r); }
+  function host(x, cb) { ev(ZOMHOST, function (h) { if (h !== 'OK') return cb('ERR ' + h); ev(x, cb); }); }
+  function jobs() { return CUTK.get('zom_jobs', {}); }
+  function near(a, b, e) { return Math.abs(a - b) <= e; }
+  // ours = every keyframe lies on a zoom this panel made here. Anything else was made by hand and stays as it is
+  function mine(sid, c) {
+    return (jobs()[sid] || []).filter(function (q) { // [scale, zoom %, x, y, face x, face y]
+      if (c.K.length < 1 || !c.K.every(function (k) { return k[1] >= q[0] - .02 && k[1] <= q[0] * (1 + q[1] / 100) + .02; })) return false; if (!c.K.some(function (k) { return near(k[1], q[0], .02) || near(k[1], q[0] * (1 + q[1] / 100), .02); })) return false;
+      if (!c.Q.length) return near(q[2], q[4], .003) && near(q[3], q[5], .003) && near(c.x, q[2], .002) && near(c.y, q[3], .002); return c.Q.length === c.K.length && c.Q.every(function (p, i) { var w = ZOOM.pose((c.K[i][1] / q[0] - 1) / q[1] * 100, q[0], [q[2], q[3]], [q[4], q[5]], q[1]); return near(p[1], w.x, .0015) && near(p[2], w.y, .0015); });
+    })[0] || null;
+  }
+  function parse(l) { var z = l.split('|'); function k(s) { return s ? s.split(',').map(function (x) { return x.split(':').map(Number); }) : []; } return { st: z[0], can: +z[1], s: +z[2], x: +z[3], y: +z[4], u: +z[5], K: k(z[6]), Q: k(z[7]) }; }
+  function read(sid, t, cb, bad) { host('ZOMH.read(' + J(sid) + ',' + J(t.id) + ')', function (r) { if (r.indexOf('OK') !== 0) return bad(err(r)); r.split('\n').slice(1).forEach(function (l) { var c = parse(l), q = t.C.filter(function (x) { return String(x.a) === String(+c.st); })[0]; if (!q) return; c.own = mine(sid, c); c.by = !c.own && (c.K.length || c.Q.length || !c.u || !c.can) ? 1 : 0; c.p0 = c.own ? [c.own[2], c.own[3]] : [c.x, c.y]; c.s0 = c.own ? c.own[0] : c.s; q.m = c; }); cb(); }); }
+  // ---- the words
+  function start() {
+    if (wait || busy || CAPU.busy) return; stop(); wait = true; note('بقرا التايم لاين...'); function bad(t) { wait = false; note(t, 1); }
+    CUTK.host('SILH.look()', function (r) {
+      if (r.indexOf('OK|') !== 0) return bad(CUTK.err(r)); var o = SILU.parse(r), hd = r.split('\n')[0].split('|'), j = CUTK.get('cap_jobs', {})[o.sid]; o.W = +hd[3]; o.H = +hd[4]; if (!o.T.some(function (t) { return t.id[0] === 'v' && t.C.length; })) return bad('مفيش فيديو على التايم لاين');
+      function fits(d) { if (!d || !d.sig) return false; var t = o.T.filter(function (t) { return t.id === d.track; })[0]; return !!t && CAPU.sig(t) === d.sig; }
+      if (CAPU.D && CAPU.D.sid === o.sid && fits(CAPU.D)) return got(o, bad); var saved = j && j.hand && fits(j); if (saved) CAPU.back(); else CAPU.start(); (function w(n) { setTimeout(function () { if (CAPU.busy) { note(CAPU.say); return w(n + 1); } if (!CAPU.D || CAPU.D.sid !== o.sid || !fits(CAPU.D)) { if (saved && n < 40) return w(n + 1); return bad(CAPU.say); } got(o, bad); }, 200); })(0);
+    });
+  }
+  // words added or taken off by hand, found again after a new listening by their text and time
+  function saveMan() { var o = CUTK.get('zom_man', {}); o[D.sid] = Object.keys(D.man).map(function (k) { return [D.W[k].t, +D.W[k].a.toFixed(2), D.man[k]]; }); var k = Object.keys(o); if (k.length > 30) delete o[k[0]]; localStorage.zom_man = J(o); }
+  function loadMan() { (CUTK.get('zom_man', {})[D.sid] || []).forEach(function (m) { var b = -1, d = .4; D.W.forEach(function (w, i) { var e = Math.abs(w.a - m[1]); if (w.t === m[0] && e < d) { d = e; b = i; } }); if (b >= 0) D.man[b] = m[2]; }); }
+  function got(o, bad) {
+    var C = CAPU.D, W = ZOOM.phrases(ZOOM.words(C.L)), S = null; if (C.au) S = new Int16Array(C.au.buffer, 44, (C.au.length - 44) >> 1); ZOOM.loud(W, S, 16000, C.t0); ZOOM.score(W); if (!W.length) return bad('مفيش كلام مكتوب');
+    var V = o.T.filter(function (t) { return t.id[0] === 'v' && t.C.length; }), at = o.T.filter(function (t) { return t.id === C.track; })[0], best = null; function share(t) { var n = 0; if (at) t.C.forEach(function (c) { at.C.forEach(function (d) { if (c.p && c.p === d.p) n += Math.max(0, Math.min(c.b, d.b) - Math.max(c.a, d.a)); }); }); return n; }
+    V.forEach(function (t) { t.sh = share(t); if (!best || t.sh > best.sh) best = t; }); D = { sid: o.sid, o: o, V: V, v: (best.sh ? best : V[0]).id, W: W, au: C.au, t0: C.t0, at: C.track, man: {}, tb: o.tb, W0: o.W, H0: o.H }; var F = CUTK.get('zom_face', {})[o.sid]; D.F = F || [.5, .4]; D.had = !!F; loadMan(); track(bad);
+  }
+  function trk() { return D.V.filter(function (t) { return t.id === D.v; })[0]; }
+  function track(bad) {
+    wait = true; note('بشوف الكليبات...'); read(D.sid, trk(), function () {
+      var t = trk(), ow = t.C.filter(function (c) { return c.m && c.m.own; })[0]; if (ow && !D.had) { D.F = [ow.m.own[4], ow.m.own[5]]; D.had = true; } pickup(); cur = D.Z.length ? Math.max(0, D.W[D.Z[0].k[0]].pa - .3) : D.W[0].a; picture(function () { wait = false; build(); note(D.had ? 'دوس على أي كلمة عشان تزود أو تشيل زووم، ودوس ▶ تشوفه' : '👆 دوس على وش اللي بيتكلم في الصورة، عشان الزووم يروح عليه'); });
+    }, bad);
+  }
+  function pickup() { var on = {}; ZOOM.choose(D.W, P.per).forEach(function (k) { on[k] = 1; }); Object.keys(D.man).forEach(function (k) { if (D.man[k]) on[k] = 1; else delete on[k]; }); D.on = Object.keys(on).map(Number).sort(function (a, b) { return a - b; }); D.C = trk().C.filter(function (c) { return !c.off; }).map(function (c) { return { a: c.a / TK, b: c.b / TK, c: c }; }); D.Z = ZOOM.snap(ZOOM.zooms(D.W, D.on, P), D.C, P.m === 'soft' ? .4 : .25); D.C.forEach(function (c) { c.K = ZOOM.keys(D.Z, c, P, D.tb / TK); }); }
+  // a frame of the film for the preview, taken where nothing is zoomed yet
+  function picture(cb) {
+    var t = null, i; function flat(x) { var c = D.C.filter(function (c) { return x >= c.a && x < c.b; })[0]; if (!c) return false; var m = c.c.m; return !m || !m.own || near(ZOOM.at(m.K.map(function (k) { return [k[0] / TK, k[1]]; }), x - c.a), m.s0, .01); } for (i = 0; i < D.W.length && t === null; i++) if (flat(D.W[i].a + .05)) t = D.W[i].a + .05; if (t === null) t = D.C[0].a; im = null;
+    head(t, function () { ev(MAPHOST, function () { ev('TSFX.imgdir("Maps")', function (d) { if (d.indexOf('OK|') !== 0) return cb(); ev('MAPH.shot(' + J(d.slice(3) + '/zoom_bg_' + Date.now() + '.png') + ')', function (r) { if (r.indexOf('OK|') !== 0) return cb(); var f = r.slice(3), z = window.cep.fs.readFile(f, window.cep.encoding.Base64); window.cep.fs.deleteFile(f); if (z.err) return cb(); var x = new Image(); x.onload = function () { im = x; cb(); }; x.onerror = function () { cb(); }; x.src = 'data:image/png;base64,' + String(z.data).replace(/\s/g, ''); }); }); }); });
+  }
+  function head(s, cb) { CUTK.host('SILH.head(' + J(D.sid) + ',' + J(String(Math.round(s * TK / D.tb) * D.tb)) + ')', function (r) { if (cb) cb(r); }); }
+  // ---- preview
+  function amount(t) { var c = D.C.filter(function (c) { return t >= c.a && t < c.b; })[0]; return c && !c.c.m.by ? ZOOM.at(c.K, Math.floor((t - c.a) * TK / D.tb + .01)) : 0; }
+  function show() {
+    if (!cv || !D) return; var w = cv.width, h = cv.height, v = amount(cur), r = 1 + v * P.z / 100, fx = D.F[0] * w, fy = D.F[1] * h; g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = '#1b2433'; g.fillRect(0, 0, w, h); if (im) g.drawImage(im, fx - fx * r, fy - fy * r, w * r, h * r);
+    if (!raf) { var q = 1 + P.z / 100; g.strokeStyle = 'rgba(255,210,80,.95)'; g.lineWidth = 4; if (v < .01) g.strokeRect(fx - fx / q, fy - fy / q, w / q, h / q); g.beginPath(); g.arc(fx, fy, 16, 0, 7); g.moveTo(fx - 28, fy); g.lineTo(fx + 28, fy); g.moveTo(fx, fy - 28); g.lineTo(fx, fy + 28); g.stroke(); }
+    tm.textContent = mmss(cur); if (box) { var k = -1; if (raf) D.W.forEach(function (x, i) { if (cur >= x.a) k = i; }); if (k !== mk) { if (box.children[mk]) box.children[mk].style.outline = ''; mk = k; if (box.children[k]) { var e = box.children[k]; e.style.outline = '2px solid #fff'; if (e.offsetTop < box.scrollTop || e.offsetTop > box.scrollTop + box.clientHeight - 40) box.scrollTop = e.offsetTop - 30; } } }
+  }
+  function mmss(s) { s = Math.max(0, s); var m = Math.floor(s / 60), q = Math.floor(s - m * 60); return m + ':' + (q < 10 ? '0' : '') + q; }
+  function stop() { if (raf) cancelAnimationFrame(raf); raf = 0; if (snd) snd.pause(); if (pb) pb.textContent = '▶ شغّل'; if (D && cv) show(); }
+  function play() {
+    if (raf) return stop(); if (!D || wait) return; var end = D.W[D.W.length - 1].b + .5, s, t0; if (cur >= end - .2) cur = Math.max(0, D.W[0].a - .2); s = cur; if (D.au) { if (!D.url) D.url = URL.createObjectURL(new Blob([D.au], { type: 'audio/wav' })); if (!snd || snd.k !== D.url) { snd = new Audio(D.url); snd.k = D.url; } } pb.textContent = '⏸ وقّف';
+    function go() { t0 = Date.now(); (function f() { raf = requestAnimationFrame(f); cur = snd && D.au && !snd.paused ? snd.currentTime + D.t0 : s + (Date.now() - t0) / 1000; if (cur >= end) { stop(); return; } show(); })(); } if (D.au) { var p = function () { snd.currentTime = Math.max(0, s - D.t0); snd.play(); go(); }; if (snd.readyState > 0) p(); else snd.onloadedmetadata = p; } else go();
+  }
+  function touch() { pickup(); chips(); foot(); show(); }
+  function chips() {
+    var k = box.scrollTop; box.innerHTML = ''; mk = -1; var on = {}, inz = {}; D.on.forEach(function (i) { on[i] = 1; }); D.W.forEach(function (w, i) { D.Z.forEach(function (z) { if ((w.a + w.b) / 2 >= z.s && (w.a + w.b) / 2 < z.e) inz[i] = 1; }); });
+    D.W.forEach(function (w, i) { var e = $('span', 'display:inline-block;padding:3px 6px;margin:2px;border-radius:4px;cursor:pointer;font-size:13px;' + (on[i] ? 'background:#d99a1c;color:#111;font-weight:700' : inz[i] ? 'background:#4a3f22;color:#ffe2a0' : 'background:#2a2d33;color:#ccc'), (on[i] ? '🔍' : '') + w.t); e.title = mmss(w.a) + (on[i] ? ' - زووم' + (w.why ? ': ' + w.why : '') + '. دوس تشيله' : ' - دوس تزود زووم هنا'); e.onclick = function () { if (wait) return; stop(); D.man[i] = on[i] ? 0 : 1; saveMan(); cur = Math.max(0, w.a - 1); touch(); }; box.appendChild(e); }); box.scrollTop = k;
+  }
+  function plan() { return D.C.filter(function (c) { return c.c.m && !c.c.m.by && (c.K.length || c.c.m.own); }); }
+  function count() { var C = plan(); return D.Z.filter(function (z) { return C.some(function (c) { return c.K.length && z.s < c.b && z.e > c.a; }); }).length; }
+  function foot() {
+    var t = trk(), W = plan(), by = D.C.filter(function (c) { return c.c.m && c.c.m.by && ZOOM.keys(D.Z, c, P, D.tb / TK).length; }).length, n = count(); info.textContent = t.lock ? 'تراك الفيديو مقفول، افتح القفل الأول' : n + ' زووم' + (by ? '. فيه ' + by + ' كليب عليه حركة انت عاملها، فهسيبه زي ما هو' : '');
+    act.textContent = D.C.some(function (c) { return c.c.m && c.c.m.own; }) ? '🔍 حدّث الزووم' : '🔍 حط الزووم على الفيديو'; act.disabled = t.lock || !W.length; act.style.opacity = act.disabled ? .5 : 1;
+  }
+  // ---- writing the keyframes
+  function sig(o) { return J(o.T.filter(function (t) { return t.id === D.v || t.id === D.at; }).map(function (t) { return [t.id, t.C.map(function (c) { return [c.a, c.b, c.i, c.sp, c.off]; })]; })); }
+  function go() {
+    if (!D || wait || busy) return; stop(); pickup(); var W = plan(), sid = J(D.sid), id = J(D.v), i = 0, N = 0; if (!W.length) return; wait = busy = true; function bad(t) { wait = busy = false; note(t, 1); } function run(x, cb) { ev(x, function (r) { if (r.indexOf('OK') !== 0) return bad(err(r)); cb(r); }); }
+    note('بتأكد إن التايم لاين ما اتغيرش...'); CUTK.host('SILH.look()', function (r) {
+      if (r.indexOf('OK|') !== 0) return bad(CUTK.err(r)); var q = SILU.parse(r); if (q.sid !== D.sid) return bad(CUTK.err('ERR other')); if (sig(q) !== sig(D.o)) return bad(err('moved')); var t = q.T.filter(function (t) { return t.id === D.v; })[0]; if (t.lock) return bad('تراك الفيديو مقفول، افتح القفل الأول');
+      // the clips are read again: a move made by hand since then is not overwritten
+      read(D.sid, t, function () { D.C.forEach(function (c) { var n = t.C.filter(function (x) { return x.a === c.c.a; })[0]; c.c.m = n.m; }); W = plan(); var j = jobs(), l = j[D.sid] || []; W.forEach(function (c) { var m = c.c.m, e = [m.s0, P.z, m.p0[0], m.p0[1], D.F[0], D.F[1]]; if (!l.some(function (p) { return J(p) === J(e); })) l.push(e); c.job = e; }); j[D.sid] = l.slice(-80); localStorage.zom_jobs = J(j); face(); one(); }, bad);
+    });
+    function one() {
+      if (i >= W.length) { wait = busy = false; W.forEach(function (c) { c.c.m.own = c.K.length ? c.job : null; }); foot(); return note('تم ✔ ' + count() + ' زووم على ' + W.filter(function (c) { return c.K.length; }).length + ' كليب. لو غيّرت حاجة دوس "حدّث الزووم"'); }
+      var c = W[i], m = c.c.m, at = sid + ',' + id + ',' + J(m.st), base = m.s0 + ',' + m.p0[0] + ',' + m.p0[1], pos = !(near(m.p0[0], D.F[0], .003) && near(m.p0[1], D.F[1], .003)), p = 0; if (!c.K.length) return run('ZOMH.clear(' + at + ',' + base + ')', function () { i++; one(); });
+      var F = pos ? D.F : m.p0, K = c.K.map(function (k) { var w = ZOOM.pose(k[1], m.s0, m.p0, F, P.z); return [k[0] * D.tb, +w.s.toFixed(4), +w.x.toFixed(6), +w.y.toFixed(6)]; }); if (!pos) c.job = c.job.slice(0, 4).concat(m.p0);
+      run('ZOMH.open(' + at + ',' + base + ',' + pos + ')', function part() { if (p >= K.length) return run('ZOMH.check(' + at + ')', check); note('بكتب الكيفريمات... ' + Math.round((i + p / K.length) / W.length * 100) + '%'); var q = K.slice(p, p + 25); p += 25; run('ZOMH.add(' + at + ',' + J(q) + ',' + pos + ')', part); });
+      function check(r) { var n = parse(r.split('\n')[1]), ok = n.K.length === K.length && n.K.every(function (z, k) { return near(z[0], K[k][0], D.tb * .6) && near(z[1], K[k][1], .02); }) && (!pos || (n.Q.length === K.length && n.Q.every(function (z, k) { return near(z[1], K[k][2], .001) && near(z[2], K[k][3], .001); }))); if (!ok) return bad('راجعت الكيفريمات ولقيتها مش مظبوطة. دوس "شيل الزووم" وجرب تاني'); N += K.length; n.own = c.job; n.by = 0; n.s0 = m.s0; n.p0 = m.p0; c.c.m = n; i++; one(); }
+    }
+  }
+  function off() {
+    if (wait || busy) return; stop(); wait = true; function bad(t) { wait = false; note(t, 1); } CUTK.host('SILH.look()', function (r) {
+      if (r.indexOf('OK|') !== 0) return bad(CUTK.err(r)); var o = SILU.parse(r), V = o.T.filter(function (t) { return t.id[0] === 'v' && t.C.length; }), i = 0, n = 0, lk = 0;
+      (function next() {
+        if (i >= V.length) { wait = false; if (D && D.sid === o.sid) { D.C.forEach(function (c) { if (c.c.m && c.c.m.own) { c.c.m.own = null; c.c.m.K = []; c.c.m.Q = []; } }); if (act) foot(); } return note(n ? 'تم ✔ الزووم اتشال من ' + n + ' كليب ورجعوا زي ما كانوا' : lk ? 'التراك مقفول، افتح القفل الأول' : 'مفيش زووم عامله البانل على الـ Sequence دي', !n); }
+        var t = V[i++]; read(o.sid, t, function () { var Q = t.C.filter(function (c) { return c.m && c.m.own; }), k = 0; if (Q.length && t.lock) { lk = 1; return next(); } (function each() { if (k >= Q.length) return next(); var m = Q[k++].m; ev('ZOMH.clear(' + [J(o.sid), J(t.id), J(m.st), m.s0, m.p0[0], m.p0[1]].join(',') + ')', function (r) { if (r.indexOf('OK') !== 0) return bad(err(r)); n++; each(); }); })(); }, bad);
+      })();
+    });
+  }
+  // ---- controls
+  function face() { var o = CUTK.get('zom_face', {}); o[D.sid] = D.F; var k = Object.keys(o); if (k.length > 60) delete o[k[0]]; localStorage.zom_face = J(o); }
+  function num(t, k, a, b, st, u, p) { var r = $('div', 'display:flex;align-items:center;margin-bottom:6px'), e = $('input', 'flex:1;min-width:0;margin:0;padding:0;direction:ltr'), v = $('span', 'width:46px;font-size:12px;text-align:left;direction:ltr', P[k] + u); r.appendChild($('span', 'width:118px;flex:none;font-size:12px;color:#bbb', t)); e.type = 'range'; e.min = a; e.max = b; e.step = st; e.value = P[k]; e.oninput = function () { P[k] = +e.value; v.textContent = e.value + u; if (k === 'z') show(); }; e.onchange = function () { keep(); if (!wait) touch(); }; r.appendChild(e); r.appendChild(v); p.appendChild(r); }
+  function build() {
+    bd.innerHTML = ''; if (D.V.length > 1) { var r = $('div', 'display:flex;align-items:center;margin:4px 0 8px'), s = $('select', 'flex:1;min-width:0;background:#333;color:#eee;border:1px solid #555;padding:5px'); D.V.forEach(function (t) { var o = $('option', '', 'V' + (+t.id.slice(1) + 1) + ': ' + t.C[0].n + (t.C.length > 1 ? ' + ' + (t.C.length - 1) : '')); o.value = t.id; s.appendChild(o); }); s.value = D.v; s.onchange = function () { if (wait) { s.value = D.v; return; } stop(); D.v = s.value; track(function (t) { wait = false; note(t, 1); }); }; r.appendChild($('span', 'width:80px;flex:none;font-size:12px;color:#bbb', 'تراك الفيديو')); r.appendChild(s); bd.appendChild(r); }
+    var k = 720 / Math.max(D.W0, D.H0); cv = $('canvas', 'width:100%;display:block;border-radius:4px;cursor:crosshair' + (D.H0 > D.W0 ? ';max-width:210px;margin:0 auto' : '')); cv.width = Math.round(D.W0 * k); cv.height = Math.round(D.H0 * k); cv.title = 'دوس على الوش'; g = cv.getContext('2d'); cv.onmousedown = function (e) { if (wait) return; stop(); var q = cv.getBoundingClientRect(); if (amount(cur) > .01) { var i; for (i = 0; i < D.W.length; i++) if (amount(D.W[i].a) < .01) { cur = D.W[i].a; break; } show(); return; } D.F = [Math.round(Math.max(.02, Math.min(.98, (e.clientX - q.left) / q.width)) * 1000) / 1000, Math.round(Math.max(.02, Math.min(.98, (e.clientY - q.top) / q.height)) * 1000) / 1000]; D.had = true; face(); show(); note('تمام، الزووم هيروح على النقطة دي. دوس ▶ تشوفه'); }; bd.appendChild(cv);
+    var p = $('div', 'display:flex;align-items:center;margin:6px 0'); pb = $('button', BT + 'flex:1', '▶ شغّل'); pb.onclick = play; tm = $('span', 'font-size:12px;width:46px;text-align:center'); p.appendChild(pb); p.appendChild(tm); bd.appendChild(p);
+    var mb = $('div', 'display:flex;margin:0 0 7px'); [['punch', '⚡ قفزة'], ['soft', '🌊 ناعم'], ['slow', '🐢 بطيء']].forEach(function (q, i) { var b = $('button', BT + 'flex:1;white-space:nowrap;padding:8px 4px' + (i ? ';margin-right:4px' : '') + (P.m === q[0] ? ';background:#2d5fb8;border-color:#6d9be8' : ''), q[1]); b.title = ['يقرّب مرة واحدة على الكلمة', 'يقرّب ويبعد بنعومة', 'يقرّب واحدة واحدة لحد آخر الجملة'][i]; b.onclick = function () { if (wait) return; P.m = q[0]; keep(); pickup(); build(); }; mb.appendChild(b); }); bd.appendChild(mb);
+    num('مقدار التقريب', 'z', 4, 60, 1, '%', bd); num('عدد الزووم في الدقيقة', 'per', 1, 20, 1, '', bd); num('أطول مدة للزووم', 'max', 1, 8, .5, 'ث', bd); if (P.m === 'soft') num('مدة الحركة', 't', .15, 1, .05, 'ث', bd);
+    box = $('div', 'max-height:220px;overflow-y:auto;background:#1c1e22;border-radius:4px;padding:5px;margin:4px 0;direction:rtl;position:relative;line-height:1.5'); bd.appendChild(box); chips(); bd.appendChild($('div', 'font-size:11px;color:#999;line-height:1.6;margin-bottom:5px', 'الأصفر = كلمة عليها زووم، والبني = الكلام اللي بيكمّل وهو مقرّب. دوس على أي كلمة تزود أو تشيل.'));
+    info = $('div', 'font-size:13px;font-weight:700;margin:4px 0 8px;line-height:1.6;color:#ffe08a'); bd.appendChild(info); act = $('button', BT + 'width:100%;background:#2f6b45;font-weight:700;padding:10px'); act.onclick = go; bd.appendChild(act); foot(); show();
+  }
+  var b = CUTK.section('openZOM', '🔍 زووم على الكلام'), a = $('button', BT + 'width:100%;background:#2d5fb8;padding:10px', '🎤 اسمع الكلام واختار الكلمات'); a.onclick = start; b.appendChild(a); var x = $('button', BT + 'width:100%;margin-top:5px;font-size:12px', '↩ شيل الزووم ورجّع الفيديو زي ما كان'); x.onclick = off; b.appendChild(x);
+  say = $('div', 'font-size:12px;margin:7px 2px;line-height:1.6;color:#bbb;min-height:19px;word-break:break-word', 'بيسمع الكلام ويقرّب على الكلمات المهمة. مفيش حاجة بتتغير قبل ما توافق.'); b.appendChild(say); bd = $('div'); b.appendChild(bd);
+  return { get D() { return D; }, get P() { return P; }, get busy() { return wait; }, get say() { return say.textContent; }, get info() { return info && info.textContent; }, start: start, go: go, off: off, touch: touch, build: build, play: play, stop: stop, amount: amount };
+})();

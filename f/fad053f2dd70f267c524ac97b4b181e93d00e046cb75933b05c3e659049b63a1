@@ -1,0 +1,96 @@
+// After Effects panel, part 1: turns one Real Estate template into separate films + camera + points + editable texts.
+var AE = (function () {
+  var S = 10; // After Effects units in one metre
+  var FP = { OpnDIN: 'DINNextLTArabic-Black', OpnCairo: 'Cairo-Black', Changa: 'Changa-Bold', Dubai: 'Dubai-Bold', Montserrat: 'Montserrat-Bold', 'Segoe UI': 'SegoeUI-Bold', Tahoma: 'Tahoma-Bold', Arial: 'Arial-BoldMT', Impact: 'Impact' };
+  var FR = { '30': [30, 1], '25': [25, 1], '24': [24, 1], '60': [60, 1], '29.97': [30000, 1001], '23.976': [24000, 1001] };
+  function r3(x) { return Math.round(x * 1000) / 1000; }
+  function W2(p) { return [r3(p[0] * S), r3(-p[1] * S), r3(-p[2] * S)]; } // engine metres (y up) to After Effects (y down)
+  // which films this template needs. '' = everything in one film
+  function passes(P, o) {
+    if (P.cam === 'reel' || P.src === 'none' || !o.lay) return [''];
+    var L = ['film'], plot = P.pa !== 'none' || P.dims === 'yes' || (P.pn && !o.ed) || P.dl.length || P.svM === 'yes';
+    if (plot) L.push('plot'); if (P.bm !== 'none') L.push('hero');
+    if (P.pa === 'walls' || P.pa === 'pin' || P.signs.length || P.sv.length || (P.lsOn === 'yes' && P.li.length) || (P.area !== 'no' && !o.ed) || (!o.ed && (P.tb.length || P.tt.some(function (q) { return q.s; })))) L.push('over');
+    if (P.nl === 'yes') L.push('neon'); return L;
+  }
+  var NM = { '': 'الفيديو', film: 'المكان', plot: 'الأرض والأبعاد', hero: 'المبنى', over: 'العواميد والخطوط', neon: 'النيون' };
+  function setup(P0, IM0, o) {
+    var P = JSON.parse(JSON.stringify(P0)), IM = Object.assign({}, IM0), L = passes(P, o); P.osQ = 'no'; delete P.ae;
+    if (o.ed) { P.aeT = 1; P.tt = []; P.tb = []; IM.logo = null; P.area = 'no'; if (L.length > 1) P.pn = ''; }
+    var Q = L.map(function (k) { var q = Object.assign({}, P); if (k) { q.ae = k; q.vig = 0; if (k !== 'neon') q.nlG = 0; if (k === 'neon') { q.nlG = P.nlG; } } return q; });
+    return { L: L, Q: Q, IM: IM };
+  }
+  function draw(g, W, H, t, D, P, IM) { g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.clearRect(0, 0, W, H); g.save(); var V = RE.frame(g, W, H, t, D, P, IM, { ss: Math.max(W, H) > 1300 ? 1.4 : 2 }); g.restore(); return V; }
+  function camKey(V) { var d = Math.max(5, V.c.d); return { p: W2(V.E), t: W2([V.E[0] + V.F[0] * d, V.E[1] + V.F[1] * d, V.E[2] + V.F[2] * d]), z: r3(V.H / 2 / V.ty), top: V.top ? W2(V.top) : null }; }
+  function txt(s) { return String(s).split(/\||\n/).map(function (q) { return q.trim(); }).join('\r'); }
+  // everything After Effects has to build, from the settings and the camera of every frame
+  function plan(P, IM, o, st, K) {
+    var D = P.D, W = o.W, H = o.H, U = Math.min(W, H) / 1080, f = o.fps[0] / o.fps[1], PO = RE.poly(P), n = PO.length, cx = 0, cz = 0, i, J = { n: o.name, W: W, H: H, num: o.fps[0], den: o.fps[1], N: K.length, S: S, font: FP[P.font] || 'DINNextLTArabic-Black', cam: { p: [], t: [], z: [], cut: [] }, pts: [], tt: [], tb: [], lab: [], gnd: [] };
+    // how far the middle of the letters is above the writing line, so texts sit where the panel puts them
+    var mc = document.createElement('canvas').getContext('2d'), ma; mc.font = '700 100px "' + P.font + '", "OpnCairo", "Segoe UI", Tahoma, Arial, sans-serif'; ma = mc.measureText('أبجد').actualBoundingBoxAscent; mc.textBaseline = 'middle'; J.mid = r3((ma - mc.measureText('أبجد').actualBoundingBoxAscent) / 100 + .05);
+    K.forEach(function (k) { J.cam.p.push(k.p); J.cam.t.push(k.t); J.cam.z.push(k.z); });
+    if (J.cam.z.every(function (z) { return Math.abs(z - J.cam.z[0]) < .01; })) J.cam.z = [J.cam.z[0]];
+    if (P.cam === 'reel') { var b = RE.shots(P, 0, D).b; for (i = 1; i < b.length - 1; i++) J.cam.cut.push(Math.ceil(b[i] * f - 1e-6)); }
+    PO.forEach(function (p) { cx += p[0] / n; cz += p[1] / n; });
+    function pt(name, p, a, g) { J.pts.push({ n: name, p: p, a: a || null, g: g || '' }); return J.pts.length - 1; }
+    var top = -1, hb = P.bm !== 'none', last = K[K.length - 1].top;
+    if (hb && last) {
+      var mv = K.some(function (k) { return k.top && Math.hypot(k.top[0] - last[0], k.top[1] - last[1], k.top[2] - last[2]) > .5; });
+      top = pt('سطح المبنى', last, mv ? K.map(function (k) { return k.top || last; }) : null);
+      var an = (P.pr + P.br) * Math.PI / 180, bx = P.px + P.bx, bz = P.pz + P.bz, dd = P.bd / 2 * P.bs / 100, hh = -last[1] / S;
+      pt('نص المبنى', W2([bx, hh / 2, bz])); pt('قدام المبنى', W2([bx + Math.sin(an) * (dd + 1), 0, bz + Math.cos(an) * (dd + 1)]));
+    }
+    var gr = pt('نص الأرض', W2([cx, 0, cz])); if (P.src !== 'none') { pt('نص واجهة الأرض', W2([(PO[0][0] + PO[1][0]) / 2, 0, (PO[0][1] + PO[1][1]) / 2])); if (n <= 12) PO.forEach(function (p, i) { pt('ركن ' + (i + 1), W2([p[0], 0, p[1]])); }); }
+    function cut(s) { s = String(s || '').split('|')[0].trim(); return s.length > 22 ? s.slice(0, 22) : s; }
+    var out = P.pE >= 100 ? -1 : P.pE / 100 * D;
+    P.signs.forEach(function (s, i) { if (!s.n) return; var h = +s.h || P.gH, z = P.gS * (s.s ? s.s / 100 : 1), q = pt('لوحة ' + (i + 1), W2([s.x, h, s.z])); if (o.ed) J.lab.push({ n: 'لوحة ' + (i + 1) + ' - ' + cut(s.n), s: txt(s.n), z: z, q: q, T: P.gT / 100 * D + i * P.gG + .31, d: .58, c: P.gC, bg: P.gB, ba: P.gA, bc: P.gE, bw: 9, rd: P.gR, px: 42, E: -1 }); });
+    P.sv.forEach(function (s, i) { if (!s.n && !s.im) return; var q = pt('خدمة ' + (i + 1), W2([s.x, 0, s.z])); if (o.ed && s.n && !(s.im && IM[s.im])) J.lab.push({ n: 'خدمة ' + (i + 1) + ' - ' + cut(s.n), s: txt(s.n), z: 3 * P.sS / 100, ds: 1, q: q, T: P.sT / 100 * D + i * P.sG + .95, d: .6, c: P.sTx, bg: s.c || P.sC, ba: 100, bw: 0, rd: 34, px: 42, up: .7, E: -1 }); });
+    P.dl.forEach(function (s, i) { pt('خط ' + (i + 1), W2([s.x, 0, s.z])); });
+    if (o.ed) {
+      var cm = RE.camAt(Object.assign({}, P, { still: 0, _pt: W < H }), Math.min(1, P.dT / 100 + .12)), ca = cm.a * Math.PI / 180, rx = Math.cos(ca), rz = -Math.sin(ca), rd = function (a) { return Math.cos(a) * rx + Math.sin(a) * rz < -.02 ? a + Math.PI : a; }, A = -P.pr * Math.PI / 180;
+      if (P.area !== 'no') {
+        var a = P.aV ? +String(P.aV).replace(/[^\d.]/g, '') : 0, v = a || RE.area(PO), s = (P.aV && !a ? P.aV : String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')) + (P.aU ? ' ' + P.aU : ''), T = P.aT / 100 * D;
+        if (P.area === 'ground') J.gnd.push({ n: 'المساحة', s: txt(s), z: P.aS, p: W2([cx, hb && Math.hypot(P.bx, P.bz) < Math.min(P.pw, P.pl) / 2 && last ? -last[1] / S + .3 : .1, cz]), r: rd(A) * 180 / Math.PI, T: T, d: .73, cnt: 1.6, c: P.aC, E: out, over: 1 });
+        else { var q2 = pt('لوحة المساحة', W2([cx, (hb && last ? -last[1] / S : 0) + P.aH, cz])); J.lab.push({ n: 'المساحة', s: txt((P.aL ? P.aL + '|' : '') + s), z: P.aS, q: q2, T: T, d: .73, cnt: P.aV && !a ? 0 : 1.6, c: P.aC, bg: '', px: 24, pin: P.aP === 'yes' ? P.bcol : '', E: out }); }
+      }
+      if (P.pn && st.L.length > 1) J.gnd.push({ n: 'اسم الأرض', s: txt(P.pn), z: P.nS, p: W2([cx + P.nX, .09, cz + P.nZ]), r: rd(A + P.nR * Math.PI / 180) * 180 / Math.PI, T: P.nT / 100 * D, d: .8, cnt: 0, c: P.nC, E: out });
+      P.tt.forEach(function (q) { if (q.s) J.tt.push({ n: 'نص ' + (J.tt.length + 1) + ' - ' + cut(q.s), s: txt(q.s), c: q.c, z: r3(q.z * U), x: r3(q.x / 100 * W), y: r3(q.y / 100 * H), b: q.b, o: q.o, r: q.r, a: q.a, T: q.T / 100 * D, E: q.E >= 100 ? -1 : q.E / 100 * D }); });
+      P.tb.forEach(function (q) { if (!q.n && !q.v && !q.s) return; var i = J.tb.length + 1, p0 = last ? [last[0] / S, -last[1] / S, -last[2] / S] : [P.px + P.bx, P.tbH, P.pz + P.bz], a = P.pr * Math.PI / 180, c = Math.cos(a), s = Math.sin(a);
+        function at(w) { return W2([w[0] + q.ox * c + q.oz * s, w[1] * q.h / 100, w[2] - q.ox * s + q.oz * c]); }
+        var mv = top >= 0 && J.pts[top].a, e = pt('مكان بوكس ' + i, at(p0), mv ? J.pts[top].a.map(function (w) { return at([w[0] / S, -w[1] / S, -w[2] / S]); }) : null);
+        J.tb.push({ n: q.n, v: q.v, u: q.u, s: q.s, cnt: q.c === 'no' ? 0 : +P.tbD, z: r3(U * P.tbS / 100 * q.z / 100), U: U, x: r3(q.x / 100 * W), y: r3(q.y / 100 * H), q: e, T: q.T / 100 * D, E: q.E >= 100 ? -1 : q.E / 100 * D, k: P.tbK, B: P.tbB, O: P.tbO, C: P.tbC, V: P.tbV, A: P.tbA, H2: P.tbH2, R: P.tbR, w: P.tbW, N: P.tbN, L: P.tbL }); });
+      if (IM.logo) J.logo = { x: P.lX / 100 * W, y: P.lY / 100 * H, w: P.lS * U, T: P.lT / 100 * D };
+    }
+    J.osm = P.osId && IM.osm && P.osA > 0 && P.src !== 'city' && P.src !== 'none' ? 17 * U : 0; J.vig = st.L.length > 1 && P.vig > 0 ? 1 : 0; return J;
+  }
+  function vignette(W, H, v) { var c = document.createElement('canvas'); c.width = W; c.height = H; var g = c.getContext('2d'), r = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * .35, W / 2, H / 2, Math.hypot(W, H) * .56); r.addColorStop(0, 'rgba(0,0,0,0)'); r.addColorStop(1, 'rgba(0,0,0,' + v / 100 + ')'); g.fillStyle = r; g.fillRect(0, 0, W, H); return c; }
+  var stopped = false;
+  // o: {W,H,fps:[num,den],lay,ed,name,dir,ff}. Writes the films into o.dir, then done(error, plan)
+  function render(P, IM, o, done) {
+    var st = setup(P, IM, o), D = P.D, f = o.fps[0] / o.fps[1], N = Math.max(2, Math.round(D * f)), id = o.id, cv = st.L.map(function () { var c = document.createElement('canvas'); c.width = o.W; c.height = o.H; return c; }), g = cv.map(function (c) { return c.getContext('2d'); }), K = [], i = 0, tmp = [], made = [], cep = window.cep, t00 = Date.now(); stopped = false;
+    function clean(all) { tmp.forEach(function (q) { cep.fs.deleteFile(q); }); tmp = []; if (all) made.forEach(function (q) { cep.fs.deleteFile(q); }); }
+    function fail(e) { clean(true); done(e); }
+    function put(c, name) { return cep.fs.writeFile(name, c.toDataURL('image/png').split(',')[1], cep.encoding.Base64).err; }
+    function step() {
+      if (stopped) return fail('اتوقف. مفيش حاجة اتضافت');
+      try {
+        for (var j = 0; j < st.L.length; j++) { var V = draw(g[j], o.W, o.H, i / f, D, st.Q[j], st.IM); if (!j) K.push(camKey(V)); else if (st.L[j] === 'hero' && V.top) K[i].top = W2(V.top); var q = o.dir + '/' + id + '_' + j + '_' + ('0000' + i).slice(-5) + '.png', e = put(cv[j], q); tmp.push(q); if (e) return fail('مش قادر أكتب الملفات (' + e + '). اتأكد إن فيه مساحة على الهارد'); }
+      } catch (x) { return fail('رسم: ' + x.message); }
+      i++; var el = (Date.now() - t00) / 1000, lf = Math.round(el / i * (N - i)); say('بيرسم ' + Math.round(i / N * 100) + '%' + (i > 5 ? ' - فاضل حوالي ' + (lf > 90 ? Math.round(lf / 60) + ' دقيقة' : lf + ' ثانية') : '')); if (i < N) return setTimeout(step, 0); encode(0);
+    }
+    function encode(j) {
+      if (j >= st.L.length) return finish(); say('بيجهز الفيديوهات ' + (j + 1) + ' من ' + st.L.length);
+      var k = st.L[j], op = k === 'film' || k === 'neon' || (!k && P.src !== 'none'), out = o.dir + '/' + id + '_' + (k || 'all') + '.mov'; made.push(out);
+      var p = cep.process.createProcess(o.ff, '-v', 'error', '-y', '-framerate', o.fps.join('/'), '-i', o.dir + '/' + id + '_' + j + '_%05d.png', '-an', '-c:v', 'prores_ks', '-profile:v', op ? '3' : '4444', '-pix_fmt', op ? 'yuv422p10le' : 'yuva444p10le', '-alpha_bits', op ? '0' : '16', '-qscale:v', op ? '9' : '11', '-vendor', 'apl0', '-vf', 'scale=out_color_matrix=bt709:out_range=tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', out);
+      if (p.err) return fail('ffmpeg ' + p.err); var t0 = Date.now(), iv = setInterval(function () { if (cep.process.isRunning(p.data).data && Date.now() - t0 < 600000) return; clearInterval(iv); if (cep.fs.stat(out).err) return fail('ffmpeg ما طلعش ملف'); encode(j + 1); }, 200);
+    }
+    function finish() {
+      clean(); var J = plan(P, IM, o, st, K), e; J.films = st.L.map(function (k, j) { return { k: k, n: NM[k], f: made[j] }; });
+      if (J.vig) { J.vig = o.dir + '/' + id + '_vignette.png'; made.push(J.vig); if (put(vignette(o.W, o.H, P.vig), J.vig)) return fail('مش قادر أكتب الملفات'); }
+      if (J.logo) { J.logo.f = o.dir + '/' + id + '_logo.png'; made.push(J.logo.f); J.logo.iw = IM.logo.width; if (put(IM.logo, J.logo.f)) return fail('مش قادر أكتب اللوجو'); }
+      var js = o.dir + '/' + id + '_plan.json', w = cep.fs.writeFile(js, JSON.stringify(J).replace(/[\u007f-\uffff]/g, function (c) { return '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4); })); if (w.err) return fail('مش قادر أكتب الملفات'); done('', js, J);
+    }
+    step();
+  }
+  return { S: S, FR: FR, passes: passes, setup: setup, draw: draw, plan: plan, camKey: camKey, render: render, stop: function () { stopped = true; } };
+})();

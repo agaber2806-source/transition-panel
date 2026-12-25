@@ -1,0 +1,10 @@
+<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><style>
+body{background:#232323;color:#ddd;font:13px "Segoe UI",Tahoma;margin:8px}h3{font-size:13px;margin:12px 0 6px;color:#9cf}
+input{width:100%;box-sizing:border-box;background:#161616;color:#eee;border:1px solid #444;padding:6px;margin-bottom:6px}
+.r{display:flex;margin-bottom:4px}.r button{background:#333;color:#eee;border:1px solid #444;padding:6px 8px;cursor:pointer}.r button:hover{background:#2d6cdf}
+.a{flex:1;text-align:right}.a small{color:#aaa;display:block}#s{position:sticky;top:0;background:#111;padding:6px;margin-bottom:6px;min-height:18px;z-index:2}
+.sp{display:flex;margin:-2px 0 8px;background:#1a1a1a;padding:6px;border:1px solid #444}.sp select{flex:1;min-width:0;background:#333;color:#eee;border:1px solid #555;padding:5px}.sp button{background:#333;color:#eee;border:1px solid #555;margin-right:6px;padding:5px 8px;cursor:pointer;white-space:nowrap}.im{min-width:40px;padding:6px 4px!important}.x{display:flex}.x input:last-child{width:80px;margin-right:6px}
+.tp{margin:-2px 0 8px;background:#1a1a1a;padding:6px;border:1px solid #444}.tr{display:flex;align-items:center;margin-bottom:4px}.tr span{width:74px;font-size:12px;color:#bbb}.tr input{flex:1;min-width:0;width:auto;margin:0}.tr button{background:#333;color:#eee;border:1px solid #555;padding:5px 8px;margin-right:4px;cursor:pointer}
+</style><div id="s">احفظ مشروع الأفتر الأول</div><input id="q" placeholder="بحث...">
+<div class="x"><input id="t" placeholder="النص لتأثيرات الكتابة (أو رقم للعداد)"><input id="d" placeholder="المدة ث" title="المدة بالثواني - سيبها فاضية للمدة الافتراضية"></div><div id="l"></div>
+<script src="CSInterface.js"></script><script src="store.js"></script><script src="gate.js" data-load="data.js,fxlist.js,fx.js,open.js,real.js,ae.js,panel.js,realui.js,aetrack.js,aeglass.js,color.js,aeui.js,health.js"></script></html>

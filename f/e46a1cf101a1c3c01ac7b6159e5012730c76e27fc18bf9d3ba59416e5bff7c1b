@@ -1,0 +1,24 @@
+// Keeps a copy of the panel's saved data outside the Adobe cache, and brings it back on a new computer or a new Adobe version.
+var TSFXD = (function () {
+  var H = 'C:/ProgramData/TransitionSFX', app = 'PPRO', last = '', F;
+  try { app = JSON.parse(window.__adobe_cep__.getHostEnvironment()).appName || app; } catch (e) {}
+  F = H + '/user_data_' + app + '.json';
+  // saved pictures are kept under Documents, which has another path on another computer
+  var DOC = ''; try { DOC = decodeURIComponent(window.__adobe_cep__.getSystemPath('myDocuments')).replace(/^file:\/+/, '').replace(/^([a-z]):/, function (m, a) { return a.toUpperCase() + ':'; }); } catch (e) {}
+  var EXT = decodeURIComponent(location.pathname).replace(/^\/([A-Za-z]:)/, '$1').replace(/\/[^\/]*$/, ''); // sounds inside the panel folder are remembered with their full path too
+  function move(v, from, to) { if (!from || !to || from === to) return v; [['/', '/'], ['/', '\\'], ['/', '\\\\'], ['/', '\\\\\\\\']].forEach(function (q) { v = v.split(from.split('/').join(q[1]) + q[1]).join(to.split('/').join(q[1]) + q[1]); }); return v; }
+  function there(p) { return !window.cep.fs.stat(p).err; }
+  function read(p) { var r = window.cep.fs.readFile(p); if (r.err) return null; try { var o = JSON.parse(r.data); return o && o.tsfx === 1 && o.data ? o : null; } catch (e) { return null; } }
+  function pack() { var d = {}; for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); d[k] = localStorage.getItem(k); } return d; }
+  function put(d, from, ext) { var n = 0; Object.keys(d).forEach(function (k) { try { localStorage.setItem(k, move(move(d[k], from, DOC), ext, EXT)); n++; } catch (e) {} }); return n; }
+  // the old copy is kept as .old, so a bad save never destroys the only good one
+  function save() {
+    var d = pack(), s = JSON.stringify(d); if (s === last || s === '{}') return 0; window.cep.fs.makedir(H); if (!there(H)) return -1;
+    var o = window.cep.fs.readFile(F); if (!o.err && o.data) window.cep.fs.writeFile(F + '.old', o.data);
+    if (window.cep.fs.writeFile(F, JSON.stringify({ tsfx: 1, app: app, docs: DOC, ext: EXT, date: new Date().toISOString(), data: d })).err) return -1; last = s; return 1;
+  }
+  var back = 0;
+  try { if (!localStorage.length) { var o = read(F) || read(F + '.old'); if (o) back = put(o.data, o.docs, o.ext); } } catch (e) {}
+  setTimeout(function () { try { save(); } catch (e) {} }, 8000); setInterval(function () { try { save(); } catch (e) {} }, 60000);
+  return { home: H, file: F, app: app, back: back, save: save, move: move, docs: DOC, there: there, read: read, count: function () { return localStorage.length; } };
+})();

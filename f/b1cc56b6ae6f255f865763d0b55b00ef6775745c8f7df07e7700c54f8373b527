@@ -1,0 +1,398 @@
+// Point tracking on drone footage: hundreds of corners are followed once through the whole clip, then any
+// point the user picks is carried by the corners around it (no frame-to-frame drift) and fine-tuned on its own picture.
+var TRK = (function () {
+  var LV = 4, R = 7;
+  function down(a, w, h) { var W = w >> 1, H = h >> 1, o = new Uint8Array(W * H), x, y; for (y = 0; y < H; y++) for (x = 0; x < W; x++) { var i = 2 * y * w + 2 * x; o[y * W + x] = (a[i] + a[i + 1] + a[i + w] + a[i + w + 1] + 2) >> 2; } return { a: o, w: W, h: H }; }
+  function pyr(g, w, h) { var P = [{ a: g, w: w, h: h }]; for (var i = 1; i < LV; i++) P.push(down(P[i - 1].a, P[i - 1].w, P[i - 1].h)); return P; }
+  function at(L, x, y) { var X = x | 0, Y = y | 0, f = x - X, e = y - Y, i = Y * L.w + X, a = L.a; return (a[i] * (1 - f) + a[i + 1] * f) * (1 - e) + (a[i + L.w] * (1 - f) + a[i + L.w + 1] * f) * e; }
+  // square patch, n x n, top left corner at (x, y)
+  function grab(L, x, y, n, o) { var X = x | 0, Y = y | 0, f = x - X, e = y - Y, a = L.a, w = L.w, p = (1 - f) * (1 - e), q = f * (1 - e), r = (1 - f) * e, s = f * e, k = 0, t = 0; for (var j = 0; j < n; j++) { var i = (Y + j) * w + X, z = i + n; for (; i < z; i++) t += o[k++] = a[i] * p + a[i + 1] * q + a[i + w] * r + a[i + w + 1] * s; } return t; }
+  var N = 2 * R + 1, I = new Float32Array(N * N), GX = new Float32Array(N * N), GY = new Float32Array(N * N), B = new Float32Array((N + 2) * (N + 2));
+  // one corner from picture A to picture B; returns [x, y, mean difference] or null
+  function klt(A, Bp, x, y, gx, gy) {
+    var dx = (gx - x) / (1 << LV - 1), dy = (gy - y) / (1 << LV - 1), res = 0;
+    for (var l = LV - 1; l >= 0; l--) {
+      var s = 1 / (1 << l), P = A[l], Q = Bp[l], cx = (x + .5) * s - .5, cy = (y + .5) * s - .5, M = R + 2, i, j, k;
+      if (cx < M || cy < M || cx >= P.w - M - 1 || cy >= P.h - M - 1) { if (l === 0) return null; dx *= 2; dy *= 2; continue; }
+      grab(P, cx - R - 1, cy - R - 1, N + 2, B);
+      var a = 0, b = 0, c = 0, mi = 0;
+      for (j = 0, k = 0; j < N; j++) for (i = 0; i < N; i++, k++) { var q = (j + 1) * (N + 2) + i + 1, u = (B[q + 1] - B[q - 1]) / 2, v = (B[q + N + 2] - B[q - N - 2]) / 2; GX[k] = u; GY[k] = v; I[k] = B[q]; mi += B[q]; a += u * u; b += u * v; c += v * v; }
+      mi /= N * N; var det = a * c - b * b; if (det < 1e-3 * (a + c) * (a + c) || a + c < 400) { if (l === 0) return null; dx *= 2; dy *= 2; continue; }
+      for (var it = 0; it < 12; it++) {
+        var X = cx + dx, Y = cy + dy; if (!(X >= R + 1 && Y >= R + 1 && X < Q.w - R - 2 && Y < Q.h - R - 2)) { if (l === 0) return null; break; }
+        var e = 0, f = 0, S = B, mj = grab(Q, X - R, Y - R, N, S) / (N * N); res = 0;
+        for (k = 0; k < N * N; k++) { var d = I[k] - mi - S[k] + mj; e += d * GX[k]; f += d * GY[k]; res += d < 0 ? -d : d; }
+        var ux = (c * e - b * f) / det, uy = (a * f - b * e) / det; dx += ux; dy += uy; if (ux * ux + uy * uy < (l ? 2e-3 : 4e-4)) break;
+      }
+      if (l > 0) { dx *= 2; dy *= 2; }
+    }
+    return [x + dx, y + dy, res / (N * N)];
+  }
+  // best corner of every empty 24 px cell (searched on the half-size picture)
+  function corners(P, busy, cell) {
+    var L = P[1], w = L.w, h = L.h, a = L.a, c = cell / 2, W = Math.floor(w / c), H = Math.floor(h / c), out = [], n = w * h, xx = new Float32Array(n), xy = new Float32Array(n), yy = new Float32Array(n), x, y, i;
+    for (y = 1; y < h - 1; y++) for (x = 1; x < w - 1; x++) { i = y * w + x; var u = (a[i + 1] - a[i - 1]) / 2, v = (a[i + w] - a[i - w]) / 2; xx[i] = u * u; xy[i] = u * v; yy[i] = v * v; }
+    function sum(m, i) { var s = 0; for (var q = -2; q <= 2; q++) { var k = i + q * w; s += m[k - 2] + m[k - 1] + m[k] + m[k + 1] + m[k + 2]; } return s; }
+    for (var cy = 0; cy < H; cy++) for (var cx = 0; cx < W; cx++) {
+      if (busy[cy * 1000 + cx]) continue; var best = 60, bx = -1, by = 0;
+      for (y = Math.max(7, cy * c); y < Math.min(h - 7, (cy + 1) * c); y++) for (x = Math.max(7, cx * c); x < Math.min(w - 7, (cx + 1) * c); x++) { i = y * w + x; if (xx[i] + yy[i] < 4) continue; var A = sum(xx, i), C = sum(yy, i), D = sum(xy, i), m = (A + C) / 2 - Math.sqrt((A - C) * (A - C) / 4 + D * D); if (m > best) { best = m; bx = x; by = y; } }
+      if (bx >= 0) out.push([bx * 2 + .5, by * 2 + .5]);
+    }
+    return out;
+  }
+  function Seq(w, h) { this.w = w; this.h = h; this.g = []; this.T = []; this.live = []; this.cut = []; }
+  Seq.prototype.add = function (gray) {
+    var S = this, w = S.w, h = S.h, f = S.g.length, P = pyr(gray, w, h), n0 = S.live.length, vx = 0, vy = 0; S.g.push(gray);
+    if (f) {
+      var K = [], m = S.mv || [0, 0], mx = [], my = [];
+      S.live.forEach(function (t) {
+        var n = t.x.length - 1, x = t.x[n], y = t.y[n], px = n ? x - t.x[n - 1] : m[0], py = n ? y - t.y[n - 1] : m[1], r = klt(S.P, P, x, y, x + px, y + py); if (!r || r[2] > 14) return;
+        var q = klt(P, S.P, r[0], r[1], x, y); if (!q || Math.abs(q[0] - x) + Math.abs(q[1] - y) > .6) return;
+        t.x.push(r[0]); t.y.push(r[1]); K.push(t); mx.push(r[0] - x); my.push(r[1] - y);
+      });
+      // never more than two corners in a cell; the older ones (longer history) stay
+      var cb = {}; K = K.filter(function (t) { var n = t.x.length - 1, c = Math.floor(t.y[n] / 24) * 1000 + Math.floor(t.x[n] / 24); cb[c] = (cb[c] || 0) + 1; return cb[c] < 3; }); var kept = mx.length;
+      S.live = K; S.cut.push(n0 > 30 && kept < n0 * .12); if (mx.length > 8) { mx.sort(function (a, b) { return a - b; }); my.sort(function (a, b) { return a - b; }); S.mv = [mx[mx.length >> 1], my[my.length >> 1]]; }
+    } else S.cut.push(false);
+    if (f % 4 === 0 || S.live.length < (S.want || 0) * .7) {
+      var cell = 24, b = {}; S.live.forEach(function (t) { var n = t.x.length - 1; b[Math.floor(t.y[n] / cell) * 1000 + Math.floor(t.x[n] / cell)] = 1; });
+      corners(P, b, cell).forEach(function (c) { var t = { s: f, x: [c[0]], y: [c[1]] }; S.T.push(t); S.live.push(t); }); S.want = S.live.length;
+    }
+    S.P = P; return S.live.length;
+  };
+  Seq.prototype.done = function () { this.T = this.T.filter(function (t) { return t.x.length > 4; }); this.live = []; this.P = null; };
+  function solve3(M, v) { // 3x3
+    var a = M[0], b = M[1], c = M[2], d = M[3], e = M[4], f = M[5], A = d * f - e * e, B = c * e - b * f, C = b * e - c * d, D = a * A + b * B + c * C; if (Math.abs(D) < 1e-9) return null;
+    var E = a * f - c * c, F = b * c - a * e, G = a * d - b * b; return v.map(function (r) { return [(A * r[0] + B * r[1] + C * r[2]) / D, (B * r[0] + E * r[1] + F * r[2]) / D, (C * r[0] + F * r[1] + G * r[2]) / D]; });
+  }
+  // local motion of the surroundings of (px,py) from picture k to picture f
+  function local(S, sup, f, px, py) {
+    var L = [], i, it; for (i = 0; i < sup.length; i++) { var t = sup[i].t, n = f - t.s; if (n < 0 || n >= t.x.length) continue; L.push([sup[i].x - px, sup[i].y - py, t.x[n], t.y[n], sup[i].d]); } if (L.length < 4) return null;
+    var ds = L.map(function (q) { return q[4]; }).sort(function (a, b) { return a - b; }), sg = Math.max(28, ds[Math.min(ds.length - 1, 11)] * .8), near = 0, r = null, sc = 1, W = L.map(function (q) { return Math.exp(-q[4] * q[4] / (2 * sg * sg)); });
+    var WW = L.map(function (q) { return Math.exp(-q[4] * q[4] / (18 * sg * sg)); }), WN = W;
+    for (it = 0; it < 10; it++) {
+      W = it < 3 ? WW : WN; var M = [0, 0, 0, 0, 0, 0], U = [0, 0, 0], V = [0, 0, 0], e = []; 
+      for (i = 0; i < L.length; i++) { var q = L[i], k = 1; if (r) { var dx = r[0][0] * q[0] + r[0][1] * q[1] + r[0][2] - q[2], dy = r[1][0] * q[0] + r[1][1] * q[1] + r[1][2] - q[3], E = dx * dx + dy * dy; k = 1 / (1 + E / (sc * sc)); k *= k; } k *= W[i]; M[0] += k * q[0] * q[0]; M[1] += k * q[0] * q[1]; M[2] += k * q[0]; M[3] += k * q[1] * q[1]; M[4] += k * q[1]; M[5] += k; U[0] += k * q[0] * q[2]; U[1] += k * q[1] * q[2]; U[2] += k * q[2]; V[0] += k * q[0] * q[3]; V[1] += k * q[1] * q[3]; V[2] += k * q[3]; }
+      // pull towards "no local deformation" when the corners lie on a line: ridge around the previous answer's scale
+      var rg = M[5] * 9, a0 = r ? (r[0][0] + r[1][1]) / 2 : 1, b0 = r ? (r[1][0] - r[0][1]) / 2 : 0; M[0] += rg; M[3] += rg; U[0] += rg * a0; U[1] -= rg * b0; V[0] += rg * b0; V[1] += rg * a0;
+      var z = solve3(M, [U, V]); if (!z) return null; r = z;
+      for (i = 0; i < L.length; i++) if ((it < 2 ? WW : WN)[i] > .2) { var h = L[i]; e.push(Math.hypot(r[0][0] * h[0] + r[0][1] * h[1] + r[0][2] - h[2], r[1][0] * h[0] + r[1][1] * h[1] + r[1][2] - h[3])); } e.sort(function (a, b) { return a - b; }); sc = Math.max(.35, 2.2 * (e[e.length >> 1] || 1));
+    }
+    e.forEach(function (v) { if (v < Math.max(1.5, sc)) near++; });
+    return { x: r[0][2], y: r[1][2], a: r[0][0], b: r[0][1], c: r[1][0], d: r[1][1], n: near, all: L.length, e: e[e.length >> 1] || 9 };
+  }
+  function support(S, k, x, y) { var o = []; S.T.forEach(function (t) { var n = k - t.s; if (n < 0 || n >= t.x.length) return; o.push({ t: t, x: t.x[n], y: t.y[n], d: Math.hypot(t.x[n] - x, t.y[n] - y) }); }); o.sort(function (a, b) { return a.d - b.d; }); return o.slice(0, 160); }
+  var PR = 13, PN = 2 * PR + 1;
+  // compares the picture around the point with the same place in picture f, following the local deformation; returns the small correction
+  function tune(S, k, x, y, f, m, i0) {
+    var A = { a: S.g[k], w: S.w, h: S.h }, Q = { a: S.g[f], w: S.w, h: S.h }, w = S.w, h = S.h, n = PN * PN, T = new Float32Array(n), i, j, q, it, sx = i0 ? i0[0] : 0, sy = i0 ? i0[1] : 0, ox = sx, oy = sy, mt = 0, vt = 0, G = PR + 2;
+    if (x < G || y < G || x > w - G - 2 || y > h - G - 2) return null; var rx = PR * (Math.abs(m.a) + Math.abs(m.b)) + 2, ry = PR * (Math.abs(m.c) + Math.abs(m.d)) + 2;
+    for (j = -PR, q = 0; j <= PR; j++) for (i = -PR; i <= PR; i++, q++) mt += T[q] = at(A, x + i, y + j); mt /= n; for (q = 0; q < n; q++) { T[q] -= mt; vt += T[q] * T[q]; } if (vt / n < 12) return null;
+    var C = new Float32Array(n), ncc = -1;
+    for (it = 0; it < 12; it++) {
+      var X = m.x + sx, Y = m.y + sy; if (X < rx + 1 || Y < ry + 1 || X > w - rx - 3 || Y > h - ry - 3) return null; var mc = 0, vc = 0, cr = 0, a = 0, b = 0, c = 0, e = 0, g = 0;
+      for (j = -PR, q = 0; j <= PR; j++) for (i = -PR; i <= PR; i++, q++) mc += C[q] = at(Q, X + m.a * i + m.b * j, Y + m.c * i + m.d * j); mc /= n; for (q = 0; q < n; q++) { C[q] -= mc; vc += C[q] * C[q]; cr += C[q] * T[q]; } ncc = cr / Math.sqrt(vc * vt + 1e-6); var gn = Math.sqrt(vt / (vc + 1e-6));
+      for (j = -PR, q = 0; j <= PR; j++) for (i = -PR; i <= PR; i++, q++) { var xx = X + m.a * i + m.b * j, yy = Y + m.c * i + m.d * j, u = (at(Q, xx + 1, yy) - at(Q, xx - 1, yy)) / 2 * gn, v = (at(Q, xx, yy + 1) - at(Q, xx, yy - 1)) / 2 * gn, d = T[q] - C[q] * gn; a += u * u; b += u * v; c += v * v; e += u * d; g += v * d; }
+      if (a + c < 1) return null; var rg = (a + c) * .004; a += rg; c += rg; e -= rg * (sx - ox); g -= rg * (sy - oy); var D = a * c - b * b; var ux = (c * e - b * g) / D, uy = (a * g - b * e) / D; sx += ux; sy += uy; if (Math.abs(sx - ox) + Math.abs(sy - oy) > 9) return { n: 0 }; if (ux * ux + uy * uy < 1e-4) break;
+    }
+    return { x: sx, y: sy, n: ncc };
+  }
+  // path of one point from picture f0 to picture f1 (either direction)
+  function walk(S, f0, f1, x, y) {
+    var st = f1 >= f0 ? 1 : -1, k = f0, kx = x, ky = y, sup = support(S, k, kx, ky), O = {}, last = { x: x, y: y }, n0 = 0, f, lost = 0; O[f0] = { x: x, y: y, ok: 1, s: 1 }; var ks = 1, pr = null, K = [1, 0, 0, 1], pk = -1, pd = null, lm = null;
+    for (f = f0 + st; f !== f1 + st; f += st) {
+      if (S.cut[st > 0 ? f : f + 1]) { for (; f !== f1 + st; f += st) O[f] = { x: last.x, y: last.y, ok: 0, s: last.s || 1, cut: 1 }; break; }
+      var m = local(S, sup, f, kx, ky); if (m && n0 < m.n) n0 = m.n;
+      if ((!m || m.n < Math.min(8, n0 * .5)) && f - st !== k) { var pv = O[f - st]; if (lm) K = [lm.a * K[0] + lm.b * K[2], lm.a * K[1] + lm.b * K[3], lm.c * K[0] + lm.d * K[2], lm.c * K[1] + lm.d * K[3]]; pd = null; k = f - st; kx = pv.x; ky = pv.y; ks = pv.s; sup = support(S, k, kx, ky); n0 = 0; var m2 = local(S, sup, f, kx, ky); m = m2 || m; if (m) n0 = m.n; }
+      if (!m) { lost++; O[f] = { x: last.x + (pr ? pr[0] : 0), y: last.y + (pr ? pr[1] : 0), ok: 0, s: last.s || 1 }; last = O[f]; continue; }
+      lm = m; var t = tune(S, f0, x, y, f, { x: m.x, y: m.y, a: m.a * K[0] + m.b * K[2], b: m.a * K[1] + m.b * K[3], c: m.c * K[0] + m.d * K[2], d: m.c * K[1] + m.d * K[3] }, pd);
+      if (k !== f0 && (!t || t.n < .8)) { var t2 = tune(S, k, kx, ky, f, m, pd); if (t2 && (!t || t2.n > t.n + .1)) t = t2; } var o = { x: m.x, y: m.y, s: ks * Math.sqrt(Math.abs(m.a * m.d - m.b * m.c)), n: t ? t.n : -1, q: m.n, k: k, e: m.e };
+      var inn = m.x > 0 && m.y > 0 && m.x < S.w && m.y < S.h; o.ok = !inn ? 2 : t && t.n > .45 ? 1 : m.n >= 6 ? 1 : 0; if (t && t.n > .72) { o.dx = t.x; o.dy = t.y; o.x += t.x; o.y += t.y; pd = [t.x, t.y]; } pr = [o.x - last.x, o.y - last.y]; O[f] = o; last = o;
+    }
+    return O;
+  }
+  // the fine-tuning is eased over a few pictures so it can never make the label jump
+  function ease(S, O, f0, f1) {
+    var a = Math.min(f0, f1), b = Math.max(f0, f1), R = {}, f, i, SG = 2.2;
+    for (f = a; f <= b; f++) { var o = O[f], sx = 0, sy = 0, sw = 1e-6, wx = 0, wy = 0; for (i = -6; i <= 6; i++) { var q = O[f + i]; if (!q || q.k !== o.k) continue; var g = Math.exp(-i * i / (2 * SG * SG)), c = q.dx === undefined ? .05 : 1; sx += g * c * (q.dx || 0); sy += g * c * (q.dy || 0); sw += g * c; } R[f] = { w: o.n === undefined ? 0 : o.n > .6 ? 0 : 1, x: o.x - (o.dx || 0) + sx / sw, y: o.y - (o.dy || 0) + sy / sw, ok: o.ok, s: o.s }; } if (O[f0].k === undefined) { R[f0].x = O[f0].x; R[f0].y = O[f0].y; }
+    return R;
+  }
+  // pins: {frame: [x, y]} set by hand; between two pins the two paths are blended. Returns one entry per picture.
+  function path(S, pins) {
+    var F = Object.keys(pins).map(Number).sort(function (a, b) { return a - b; }), N = S.g.length, R = new Array(N), f; if (!F.length) return R;
+    function leg(a, b) { var p = pins[a]; return ease(S, walk(S, a, b, p[0], p[1]), a, b); }
+    var L = leg(F[0], 0); for (f = 0; f <= F[0]; f++) R[f] = L[f]; var sc = 1;
+    for (var i = 0; i < F.length; i++) { var a = F[i], b = i + 1 < F.length ? F[i + 1] : N - 1, u = leg(a, b), v = i + 1 < F.length ? leg(b, a) : null; for (f = a; f <= b; f++) { var t = v ? (f - a) / (b - a) : 0; R[f] = v ? { x: u[f].x * (1 - t) + v[f].x * t, y: u[f].y * (1 - t) + v[f].y * t, ok: (t < .5 ? u : v)[f].ok, w: (t < .5 ? u : v)[f].w, s: sc * u[f].s } : { x: u[f].x, y: u[f].y, ok: u[f].ok, w: u[f].w, s: sc * u[f].s }; } sc = R[b].s; }
+    return R;
+  }
+  return { Seq: Seq, path: path, klt: klt, pyr: pyr };
+})();
+
+// ---- drawing of the labels; everything is in sequence pixels, U = size of one design unit
+var TRD = (function () {
+  function cl(x) { return x < 0 ? 0 : x > 1 ? 1 : x; } function eo(x) { x = cl(x); return 1 - Math.pow(1 - x, 3); } function bk(x) { x = cl(x); var c = 1.7, y = x - 1; return 1 + (c + 1) * y * y * y + c * y * y; }
+  function rgba(h, a) { var n = parseInt(h.slice(1), 16); return 'rgba(' + (n >> 16) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')'; }
+  function rr(g, x, y, w, h, r) { r = Math.min(r, w / 2, h / 2); g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
+  function ar(s) { return /[֐-ࣿ]/.test(s); }
+  function sh(g, U, a) { g.shadowColor = 'rgba(0,0,0,' + a + ')'; g.shadowBlur = 14 * U; g.shadowOffsetY = 3 * U; } function ns(g) { g.shadowColor = 'transparent'; g.shadowBlur = 0; g.shadowOffsetY = 0; }
+  function txt(g, s, x, y, px, col, F, al) { g.font = '700 ' + px + 'px ' + F; g.direction = ar(s) ? 'rtl' : 'ltr'; g.textAlign = al || 'center'; g.textBaseline = 'alphabetic'; g.fillStyle = col; g.fillText(s, x, y); }
+  function wid(g, s, px, F) { g.font = '700 ' + px + 'px ' + F; g.direction = ar(s) ? 'rtl' : 'ltr'; return g.measureText(s).width; }
+  function dot(g, x, y, r, c, t) { var q = (t % 1.6) / 1.6; g.lineWidth = r * .3; g.strokeStyle = rgba(c.c, .8 * (1 - q)); g.beginPath(); g.arc(x, y, r * (1 + 2.6 * q), 0, 7); g.stroke(); g.fillStyle = '#fff'; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); g.fillStyle = c.c; g.beginPath(); g.arc(x, y, r * .62, 0, 7); g.fill(); }
+  // c.ym: highest place its point reaches while the label is on (design units), so the label stays on one side the whole time
+  // c: label, p: its points on screen, t: seconds since it appeared, o: 1 -> 0 when leaving, W/H frame
+  function one(g, c, p, t, o, W, H, U, F) {
+    var k = c.z / 100 * U, x = p[0][0], y = p[0][1], T1 = 50 * k, T2 = 29 * k, a1 = eo(t / .35) * o, ln = eo((t - .15) / .4) * o, bx = eo((t - .4) / .45) * o, tx = cl((t - .6) / .3) * o, tw = c.t ? wid(g, c.t, T1, F) : 0, sw = c.s ? wid(g, c.s, T2, F) : 0, w = Math.max(tw, sw), m = 26 * U, two = c.t && c.s;
+    if (c.k === 'plot') return plot(g, c, p, t, o, W, H, U, F, k);
+    var len = c.l * U, dx = c.d === 'r' ? len * .7 : c.d === 'l' ? -len * .7 : 0, X = x + dx, Y = y - len, pad = 24 * k, bw = w + 2 * pad, bh = (c.t ? T1 * 1.12 : 0) + (c.s ? T2 * 1.35 : 0) + 22 * k;
+    function keep(b, top) { X = Math.max(m + b / 2, Math.min(W - m - b / 2, X)); var q = c.ym === undefined ? y : Math.min(y, c.ym * U), low = Math.max(m + top, q - (y - Y)) > q - 24 * U; Y = low ? Math.min(y + 50 * k + top, Math.max(y + 24 * k + top, H - m)) : Math.max(m + top, Y); }
+    function line(to) { if (Y > y) to = Y - bh + 4 * k; g.lineWidth = 3.2 * k; g.lineCap = 'round'; g.strokeStyle = c.st === 'line' ? c.c : '#fff'; g.beginPath(); g.moveTo(x, y); g.lineTo(x + (X - x) * ln, y + (to - y) * ln); g.stroke(); }
+    function words(cx, yb, c1, c2, rise) { g.globalAlpha = tx; var s = (1 - eo((t - .6) / .4)) * 16 * k * (rise || 1); if (c.t) txt(g, c.t, cx, yb - (two ? T2 * 1.35 : 0) + s, T1, c1, F); if (c.s) txt(g, c.s, cx, yb + s, T2, c2, F); if (heavy) { g.shadowBlur = 5 * U; g.shadowColor = 'rgba(0,0,0,.95)'; if (c.t) txt(g, c.t, cx, yb - (two ? T2 * 1.35 : 0) + s, T1, c1, F); if (c.s) txt(g, c.s, cx, yb + s, T2, c2, F); } g.globalAlpha = 1; }
+    var heavy = c.st === 'line' || c.st === 'arrow' || c.st === 'ring'; g.save(); sh(g, U, .6);
+    if (c.st === 'line') {
+      keep(w + 10 * k, bh); line(Y); g.lineWidth = 4 * k; g.strokeStyle = c.c; g.beginPath(); g.moveTo(X - (w / 2 + 10 * k) * bx, Y); g.lineTo(X + (w / 2 + 10 * k) * bx, Y); g.stroke(); words(X, Y - 18 * k, c.f, c.f); if (a1 > 0) dot(g, x, y, 11 * k * a1, c, t);
+    } else if (c.st === 'glass' || c.st === 'solid') {
+      keep(bw, bh); if (c.st === 'glass') line(Y); else { g.fillStyle = c.c; g.globalAlpha = bx; g.beginPath(); var tp = Math.max(-bw / 2 + 30 * k, Math.min(bw / 2 - 30 * k, (x - X) * .5)); var ey = Y > y ? Y - bh + 2 : Y - 2; g.moveTo(X + tp - 13 * k, ey); g.lineTo(X + tp + 13 * k, ey); g.lineTo(x + (X + tp - x) * (1 - ln), y + (ey - y) * (1 - ln)); g.closePath(); g.fill(); g.globalAlpha = 1; }
+      if (bx > 0) { var ww = bw * (.25 + .75 * bx); g.globalAlpha = cl(bx * 2); rr(g, X - ww / 2, Y - bh, ww, bh, 14 * k); g.fillStyle = c.st === 'glass' ? 'rgba(12,16,24,.66)' : c.c; g.fill(); ns(g); if (c.st === 'glass') { g.lineWidth = 1.6 * k; g.strokeStyle = 'rgba(255,255,255,.32)'; g.stroke(); g.fillStyle = c.c; rr(g, X - ww / 2 + 10 * k, Y - 6 * k, ww - 20 * k, 6 * k, 3 * k); g.fill(); } g.globalAlpha = 1; }
+      ns(g); words(X, Y - (c.s ? 18 : 20) * k, c.f, c.st === 'glass' ? rgba(c.f, .82) : c.f); sh(g, U, .5); if (a1 > 0 && c.st === 'glass') dot(g, x, y, 10 * k * a1, c, t);
+    } else if (c.st === 'pin') {
+      var s = bk(t / .5) * o, r = 34 * k * s, f = (1 - eo(t / .45)) * 120 * k, py = y - f; g.fillStyle = 'rgba(0,0,0,.35)'; ns(g); g.beginPath(); g.ellipse(x, y, 20 * k * a1, 7 * k * a1, 0, 0, 7); g.fill(); sh(g, U, .5); if (r > 1) { g.fillStyle = c.c; g.beginPath(); g.moveTo(x, py); g.bezierCurveTo(x - r * .5, py - r * .9, x - r, py - r * 1.3, x - r, py - r * 1.95); g.arc(x, py - r * 1.95, r, Math.PI, 0); g.bezierCurveTo(x + r, py - r * 1.3, x + r * .5, py - r * .9, x, py); g.fill(); ns(g); g.fillStyle = '#fff'; g.beginPath(); g.arc(x, py - r * 1.95, r * .42, 0, 7); g.fill(); }
+      X = x; Y = y - 34 * k * 3.1 - 14 * k; keep(bw, bh); if (bx > 0) { sh(g, U, .45); g.globalAlpha = bx; rr(g, X - bw / 2 * bx, Y - bh, bw * bx, bh, 16 * k); g.fillStyle = '#ffffff'; g.fill(); ns(g); g.globalAlpha = 1; words(X, Y - 20 * k, c.f === '#ffffff' ? '#10151f' : c.f, '#4a5568'); }
+    } else if (c.st === 'arrow') {
+      var b = (1 + Math.sin(t * 5)) * 11 * k, A = bk(t / .5) * o, q = 30 * k * A, ty = y - 14 * k - b - (1 - A) * 60 * k; if (q > 1) { g.fillStyle = c.c; g.beginPath(); g.moveTo(x, ty); g.lineTo(x - q * 1.25, ty - q * 1.35); g.lineTo(x - q * .5, ty - q * 1.35); g.lineTo(x - q * .5, ty - q * 3.1); g.lineTo(x + q * .5, ty - q * 3.1); g.lineTo(x + q * .5, ty - q * 1.35); g.lineTo(x + q * 1.25, ty - q * 1.35); g.closePath(); g.fill(); g.lineWidth = 3 * k; g.strokeStyle = '#fff'; g.lineJoin = 'round'; g.stroke(); }
+      X = x; Y = y - 140 * k; keep(w, bh); sh(g, U, .8); words(X, Y - 6 * k, c.f, c.f);
+    } else if (c.st === 'ring') {
+      var R = 70 * k * bk(t / .6) * o; ns(g); if (R > 1) for (var i = 0; i < 2; i++) { g.lineWidth = (i ? 3 : 7) * k; g.strokeStyle = rgba(c.c, i ? .6 : 1); g.setLineDash(i ? [10 * k, 12 * k] : [R * 1.1, R * .47]); g.lineDashOffset = (i ? 1 : -1) * t * 60 * k; g.beginPath(); g.ellipse(x, y, R * (i ? 1.3 : 1), R * (i ? 1.3 : 1) * .42, 0, 0, 7); g.stroke(); } g.setLineDash([]); sh(g, U, .6); keep(w, bh); line(Y + 6 * k); words(X, Y - 8 * k, c.f, c.f);
+    }
+    g.restore();
+  }
+  function plot(g, c, p, t, o, W, H, U, F, k) {
+    var n = p.length, L = [], tot = 0, i, cx = 0, cy = 0, q = eo(t / 1.1), fl = cl((t - .8) / .5) * o, open = n < 3; p.forEach(function (a) { cx += a[0] / n; cy += a[1] / n; }); for (i = 0; i < (open ? n - 1 : n); i++) { var a = p[i], b = p[(i + 1) % n], d = Math.hypot(b[0] - a[0], b[1] - a[1]); L.push(d); tot += d; }
+    g.save(); g.globalAlpha = o; g.lineJoin = g.lineCap = 'round';
+    if (!open) { g.beginPath(); p.forEach(function (a, j) { j ? g.lineTo(a[0], a[1]) : g.moveTo(a[0], a[1]); }); g.closePath(); g.fillStyle = rgba(c.c, c.o / 100 * fl); g.fill(); }
+    sh(g, U, .5); g.lineWidth = 6 * k; g.strokeStyle = c.c; g.beginPath(); g.moveTo(p[0][0], p[0][1]); var left = tot * q; for (i = 0; i < L.length && left > 0; i++) { var e = p[(i + 1) % n], r = Math.min(1, left / (L[i] || 1)); g.lineTo(p[i][0] + (e[0] - p[i][0]) * r, p[i][1] + (e[1] - p[i][1]) * r); left -= L[i]; } g.stroke();
+    p.forEach(function (a, j) { var z = bk((t - .9 * j / n) / .3); if (z > 0) { g.fillStyle = '#fff'; g.beginPath(); g.arc(a[0], a[1], 8 * k * z, 0, 7); g.fill(); } }); g.restore();
+    if (!c.t && !c.s) return; var T1 = 50 * k, T2 = 29 * k, tx = cl((t - 1) / .35) * o, w = Math.max(c.t ? wid(g, c.t, T1, F) : 0, c.s ? wid(g, c.s, T2, F) : 0), bh = (c.t ? T1 * 1.12 : 0) + (c.s ? T2 * 1.35 : 0) + 18 * k, m = 26 * U; cx = Math.max(m + w / 2 + 20 * k, Math.min(W - m - w / 2 - 20 * k, cx)); cy = Math.max(m + bh / 2, Math.min(H - m - bh / 2, cy));
+    g.save(); g.globalAlpha = tx; rr(g, cx - w / 2 - 20 * k, cy - bh / 2, w + 40 * k, bh, 12 * k); g.fillStyle = 'rgba(10,13,20,.62)'; g.fill(); var yb = cy + bh / 2 - 16 * k; if (c.t) txt(g, c.t, cx, yb - (c.s ? T2 * 1.35 : 0), T1, c.f, F); if (c.s) txt(g, c.s, cx, yb, T2, rgba(c.f, .85), F); g.restore();
+  }
+  return { one: one };
+})();
+
+var TRKHOST = '"OK"';
+// ---- section "labels on filmed drone footage": takes the clip under the playhead, follows it, draws the labels on a transparent layer
+var TRU = (function () {
+  var C = null, box, bd, cv, g, sl, tm, lst, msg, foot = function () {}, cur = 0, add = null, drag = null, raf = 0, wait = false, TK = 254016000000;
+  function $(t, css, x) { var e = document.createElement(t); if (css) e.style.cssText = css; if (x !== undefined) e.textContent = x; return e; }
+  var BT = 'background:#333;color:#eee;border:1px solid #555;padding:7px 8px;cursor:pointer;border-radius:4px;font:13px "Segoe UI",Tahoma;';
+  var ST = [['line', 'خط واسم'], ['glass', 'بوكس زجاجي'], ['solid', 'بوكس بلون'], ['pin', 'دبوس موقع'], ['arrow', 'سهم بيتحرك'], ['ring', 'دايرة على الأرض']], DR = [['u', 'فوق'], ['r', 'فوق يمين'], ['l', 'فوق شمال']];
+  var FN = [['OpnCairo', 'Cairo Black'], ['OpnDIN', 'DIN Black'], ['Dubai', 'Dubai'], ['Segoe UI', 'Segoe UI'], ['Tahoma', 'Tahoma']], SN = [['Pop', 'بوب'], ['Click', 'كليك'], ['Whoosh_Soft', 'ووش هادي'], ['Light_Sweep', 'لمعة'], ['', 'من غير صوت']];
+  var ERR = { seq: 'افتح الكومبوزيشن الأول', clip: 'حط المؤشر فوق كليب فيديو متصور (مش صورة ولا نص)', motion: 'ما قدرتش أقرا إعدادات الكليب', track: 'مفيش Video Track فاضي فوق الكليب. كليك يمين على اسم التراك > Add Track وجرب تاني', other: 'انت فاتح Sequence تانية. ارجع للـ Sequence اللي فيها الكليب', 'import': 'بريمير ما استوردش الملف. جرب تاني', place: 'الطبقة ما نزلتش، دوس Ctrl+Z وجرب تاني' };
+  function err(r) { var k = String(r).replace('ERR ', ''); return ERR[k] || k; }
+  var say2 = null; function note(t, e) { [msg, say2].forEach(function (m) { if (m) { m.textContent = t; m.style.color = e ? '#ff9a9a' : '#9fe0b0'; } }); }
+  function setup() { try { return JSON.parse(localStorage.trk_set || '{}'); } catch (e) { return {}; } }
+  function opt(k, d) { var v = setup()[k]; return v === undefined ? d : v; }
+  function put(k, v) { var o = setup(); o[k] = v; localStorage.trk_set = J(o); }
+  function jobs() { try { return JSON.parse(localStorage.trk_jobs || '{}'); } catch (e) { return {}; } }
+  // the labels of the last 30 clips are remembered (the tracking itself is done again when the clip is fetched)
+  function save() {
+    if (!C) return; var o = jobs();
+    o[C.key] = { d: Date.now(), L: C.L.map(function (c) { var q = {}; Object.keys(c).forEach(function (k) { if (k !== 'P' && k !== 'V' && k !== 'ym' && k !== 'yk') q[k] = c[k]; }); return q; }), old: C.old, oldS: C.oldS };
+    Object.keys(o).sort(function (a, b) { return o[b].d - o[a].d; }).slice(30).forEach(function (k) { delete o[k]; }); localStorage.trk_jobs = J(o);
+  }
+  // source picture (0..1) <-> sequence pixels, for frame f
+  function mat(f) {
+    var l = C.M.length - 1, i = Math.min(l, Math.floor(f)), u = f - Math.floor(f), m = C.M[i]; if (u && i < l) m = m.map(function (v, j) { return v * (1 - u) + C.M[i + 1][j] * u; }); var r = m[4] * Math.PI / 180, a = C.sw * C.base * m[2] / 100, b = C.sh * C.base * m[3] / 100, c = Math.cos(r), s = Math.sin(r), ax = m[5] * a, ay = m[6] * b;
+    return [a * c, a * s, -b * s, b * c, m[0] * C.W - ax * c + ay * s, m[1] * C.H - ax * s - ay * c];
+  }
+  function fwd(f, x, y) { var m = mat(f); return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]; }
+  function inv(f, X, Y) { var m = mat(f), d = m[0] * m[3] - m[1] * m[2]; X -= m[4]; Y -= m[5]; return [(m[3] * X - m[2] * Y) / d, (m[0] * Y - m[1] * X) / d]; }
+  function track(c) {
+    c.P = c.p.map(function (pins) {
+      var q = {}; Object.keys(pins).forEach(function (f) { if (+f < C.N) q[f] = [pins[f][0] * C.S.w - .5, pins[f][1] * C.S.h - .5]; });
+      return Object.keys(q).length ? TRK.path(C.S, q).map(function (o) { return { x: (o.x + .5) / C.S.w, y: (o.y + .5) / C.S.h, ok: o.ok, w: o.w }; }) : null;
+    });
+    if (c.P.some(function (q) { return !q; })) { c.P = null; return; }
+    // the label leaves softly when its place leaves the picture or is lost
+    var V = new Float32Array(C.N), v, f, B = [], st = 1 / Math.max(3, Math.round(C.fps * .25)), mx = C.W * .01;
+    for (f = 0; f < C.N; f++) { var bad = 0; c.P.forEach(function (P) { var s = fwd(f, P[f].x, P[f].y); if (P[f].ok === 0 || s[0] < mx || s[1] < mx || s[0] > C.W - mx || s[1] > C.H - mx) bad++; }); B.push(c.k === 'plot' ? bad > c.P.length / 2 : bad > 0); }
+    v = B[0] ? 0 : 1; for (f = 0; f < C.N; f++) { v = Math.max(0, Math.min(1, v + (B[f] ? -st : st))); V[f] = v; }
+    v = 1; for (f = C.N - 1; f >= 0; f--) { v = B[f] ? 0 : Math.min(1, v + st); V[f] = Math.min(V[f], v); } c.V = V;
+  }
+  function spot(c, f) { var i = Math.floor(f), u = f - i, j = Math.min(C.N - 1, i + 1); return c.P.map(function (P) { return fwd(f, P[i].x * (1 - u) + P[j].x * u, P[i].y * (1 - u) + P[j].y * u); }); }
+  function state(c) {
+    if (!c.P) return ['مستني التتبع', '#aaa']; var a = Math.round(c.a * C.fps), b = c.b === '' ? C.N : Math.min(C.N, Math.round(c.b * C.fps)), gone = 0, weak = 0, n = 0, g1 = -1;
+    for (var f = a; f < b; f++) { n++; if (c.V[f] < .5) { gone++; if (g1 < 0) g1 = f; } c.P.forEach(function (P) { if (P[f].w && P[f].ok === 1) weak += 1 / c.P.length; }); }
+    if (!n) return ['وقت الظهور بره الكليب', '#ffb37a']; if (gone > n * .9) return ['المكان مش ظاهر في الوقت ده', '#ff9a9a'];
+    if (weak > n * .25) return ['⚠️ المكان ده صعب يتمسك. راجعه بـ ▶ ولو اتحرك صلّحه بالماوس', '#ffd27a'];
+    if (gone) return ['ماسك، وبيختفي حوالي الثانية ' + (g1 / C.fps).toFixed(1) + ' لأن المكان بيخرج من الصورة', '#9fe0b0']; return ['✓ ماسك في المكان', '#9fe0b0'];
+  }
+  function high(c) {
+    var K = [c.a, c.b, c.V], o = c.yk, a = Math.max(0, Math.round(c.a * C.fps)), b = c.b === '' ? C.N : Math.min(C.N, Math.round(c.b * C.fps)), f, m = Infinity; if (o && o[0] === K[0] && o[1] === K[1] && o[2] === K[2]) return;
+    for (f = a; f < b; f++) if (c.V[f] > 0) c.P.forEach(function (P) { m = Math.min(m, fwd(f, P[f].x, P[f].y)[1]); }); c.yk = K; c.ym = isFinite(m) ? m / (Math.min(C.W, C.H) / 1080) : undefined;
+  }
+  function scene(G, f, W, H) {
+    var k = W / C.W, U = Math.min(W, H) / 1080, F = '"' + opt('font', 'OpnCairo') + '", "Segoe UI", Tahoma';
+    C.L.forEach(function (c) {
+      if (!c.P) return; high(c); var T = f / C.fps, t = T - c.a; if (t < 0 || c.b !== '' && T >= c.b) return; var o = c.V[Math.floor(f)]; if (c.b !== '') o = Math.min(o, (c.b - T) / .35); if (o <= 0) return; o = o * o * (3 - 2 * o);
+      TRD.one(G, c, spot(c, f).map(function (s) { return [s[0] * k, s[1] * k]; }), t, o, W, H, U, F);
+    });
+  }
+  function base(G, im, f, k, dx, dy) { var m = mat(f); G.setTransform(m[0] * k, m[1] * k, m[2] * k, m[3] * k, m[4] * k + (dx || 0), m[5] * k + (dy || 0)); G.drawImage(im, 0, 0, 1, 1); G.setTransform(1, 0, 0, 1, 0, 0); }
+  function show() {
+    if (!C) return; var k = cv.width / C.W, u = cv.width / Math.max(200, cv.clientWidth || 320); g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = '#000'; g.fillRect(0, 0, cv.width, cv.height); base(g, C.I[cur], cur, k); g.save(); scene(g, cur, cv.width, cv.height); g.restore();
+    if (!raf) {
+      C.L.forEach(function (c, i) { if (c.P) c.P.forEach(function (P) { var s = fwd(cur, P[cur].x, P[cur].y); g.strokeStyle = i === C.sel ? '#ffe14d' : '#fff'; g.lineWidth = 1.5 * u; g.beginPath(); g.arc(s[0] * k, s[1] * k, 6 * u, 0, 7); g.stroke(); }); });
+      if (add) { g.strokeStyle = g.fillStyle = '#ffe14d'; g.lineWidth = 2 * u; g.beginPath(); add.forEach(function (q, j) { var s = fwd(cur, q[0], q[1]); j ? g.lineTo(s[0] * k, s[1] * k) : g.moveTo(s[0] * k, s[1] * k); }); g.stroke(); add.forEach(function (q) { var s = fwd(cur, q[0], q[1]); g.beginPath(); g.arc(s[0] * k, s[1] * k, 4 * u, 0, 7); g.fill(); }); }
+    }
+    if (drag) loupe(u, k); sl.value = cur; tm.textContent = (cur / C.fps).toFixed(1) + ' / ' + (C.N / C.fps).toFixed(1);
+  }
+  // magnifier while the mouse is down, so a small preview is enough for an exact place
+  function loupe(u, k) {
+    var z = 4, R = 52 * u, x = drag.x, y = drag.y, cx = x < cv.width / 2 ? cv.width - R - 6 * u : R + 6 * u, cy = R + 6 * u; g.save(); g.beginPath(); g.arc(cx, cy, R, 0, 7); g.clip(); g.fillStyle = '#000'; g.fillRect(cx - R, cy - R, 2 * R, 2 * R); base(g, C.I[cur], cur, k * z, cx - x * z, cy - y * z); g.restore();
+    g.strokeStyle = '#ffe14d'; g.lineWidth = 2 * u; g.beginPath(); g.arc(cx, cy, R, 0, 7); [[-1, 0], [1, 0], [0, -1], [0, 1]].forEach(function (d) { g.moveTo(cx + d[0] * 12 * u, cy + d[1] * 12 * u); g.lineTo(cx + d[0] * 3 * u, cy + d[1] * 3 * u); }); g.stroke();
+  }
+  function stop() { if (raf) cancelAnimationFrame(raf); raf = 0; if (C) { C.pb.textContent = '▶'; show(); } }
+  function play() { if (raf) return stop(); var t0 = performance.now() - (cur >= C.N - 2 ? 0 : cur / C.fps * 1000); C.pb.textContent = '⏸'; (function go() { raf = requestAnimationFrame(go); cur = Math.max(0, Math.floor((performance.now() - t0) / 1000 * C.fps)); if (cur >= C.N) { cur = C.N - 1; return stop(); } show(); })(); }
+  function seek(f) { if (raf) stop(); cur = Math.max(0, Math.min(C.N - 1, Math.round(f))); show(); }
+  function commit(k, pts) {
+    var z = C.L[C.L.length - 1], n = C.L.length, i = C.L.filter(function (c) { return c.k !== 'plot'; }).pop();
+    var c = { k: k, t: k !== 'plot' ? 'اسم المكان' : pts.length < 3 ? '500 متر' : 'اسم المشروع', s: '', st: i ? i.st : 'glass', d: 'u', c: z ? z.c : '#22c58b', f: '#ffffff', z: z ? z.z : 100, l: i ? i.l : 170, o: 28, a: Math.round((.4 + n * .5) * 10) / 10, b: '', p: pts.map(function (q) { var o = {}; o[cur] = q; return o; }) };
+    if (c.a > C.N / C.fps - 1.5) c.a = 0; C.L.push(c); C.sel = n; add = null; foot(); redo(c, 'اتضاف. اكتب الاسم تحت، ودوس ▶ تشوفه ماسك');
+  }
+  function redo(c, t) { note('بيتتبع المكان...'); setTimeout(function () { try { track(c); note(t); } catch (e) { note('حصلت مشكلة في التتبع: ' + e.message, 1); } save(); list(); show(); }, 30); }
+  function xy(e) { var r = cv.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * cv.width, (e.clientY - r.top) / r.height * cv.height]; }
+  function down(e) {
+    if (!C || wait) return; e.preventDefault(); if (raf) stop(); var q = xy(e), k = cv.width / C.W, best = 14 * cv.width / cv.clientWidth, h = null;
+    if (!add) C.L.forEach(function (c, i) { if (c.P) c.P.forEach(function (P, j) { var s = fwd(cur, P[cur].x, P[cur].y), d = Math.hypot(s[0] * k - q[0], s[1] * k - q[1]); if (d < best) { best = d; h = { i: i, j: j }; } }); });
+    if (!add && !h) return note('دوس "＋ اسم على مكان" الأول، أو امسك نقطة موجودة وحرّكها'); drag = { x: q[0], y: q[1], h: h, x0: q[0], y0: q[1] }; if (h) C.sel = h.i; show();
+  }
+  function move(e) { if (!drag) return; var q = xy(e); drag.x = Math.max(0, Math.min(cv.width - 1, q[0])); drag.y = Math.max(0, Math.min(cv.height - 1, q[1])); show(); }
+  function up() {
+    if (!drag) return; var d = drag, k = C.W / cv.width, p = inv(cur, d.x * k, d.y * k); drag = null; if (p[0] < 0 || p[1] < 0 || p[0] > 1 || p[1] > 1) { note('المكان ده بره صورة الكليب', 1); return show(); }
+    if (d.h) { if (Math.hypot(d.x - d.x0, d.y - d.y0) < 2) { list(); return show(); } var c = C.L[d.h.i]; c.p[d.h.j][cur] = p; return redo(c, 'اتصلّح عند اللحظة دي، والتتبع اتظبط حواليها'); }
+    if (!add) return show(); if (add.kind !== 'plot') return commit('one', [p]);
+    add.push(p); note(add.length < 2 ? 'كمّل، دوس على الركن اللي بعده' : 'كمّل باقي الأركان، ولما تخلص دوس "✔ خلصت"'); foot(); show();
+  }
+  function list() { lst.innerHTML = ''; C.L.forEach(card); }
+  function card(c, i) {
+    var on = i === C.sel, d = $('div', 'border:1px solid ' + (on ? '#5a7bb8' : '#444') + ';background:#1b1b1b;border-radius:5px;margin-bottom:6px'), h = $('div', 'display:flex;align-items:center;padding:7px 8px;cursor:pointer'), s = state(c), x = $('button', BT + 'padding:3px 8px', '🗑');
+    function name() { return (on ? '▾ ' : '◂ ') + (c.k !== 'plot' ? '📍 ' : c.p.length < 3 ? '📏 ' : '▱ ') + (c.t || c.s || 'من غير كلام'); }
+    var n = $('b', 'flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis', name()), z = $('div', 'padding:0 8px 6px;font-size:12px;color:' + s[1], s[0]); x.title = 'امسحه';
+    x.onclick = function (e) { e.stopPropagation(); if (wait) return; C.L.splice(i, 1); C.sel = -1; save(); list(); show(); }; h.onclick = function () { C.sel = on ? -1 : i; list(); show(); }; h.appendChild(n); h.appendChild(x); d.appendChild(h); d.appendChild(z); lst.appendChild(d); if (!on) return;
+    var b = $('div', 'padding:0 8px 8px'); d.appendChild(b);
+    function ch() { save(); var q = state(c); z.textContent = q[0]; z.style.color = q[1]; n.textContent = name(); show(); }
+    function row(t) { var r = $('div', 'display:flex;align-items:center;margin-bottom:5px'); r.appendChild($('span', 'width:88px;font-size:12px;color:#bbb;flex:none', t)); b.appendChild(r); return r; }
+    function text(t, k, p) { var e = $('input', 'flex:1;min-width:0;margin:0;width:auto'); e.value = c[k]; e.placeholder = p; e.dir = 'auto'; e.oninput = function () { c[k] = e.value; ch(); }; row(t).appendChild(e); }
+    function pick(t, k, L) { var e = $('select', 'flex:1;min-width:0;background:#333;color:#eee;border:1px solid #555;padding:5px'); L.forEach(function (q) { var o = $('option', '', q[1]); o.value = q[0]; e.appendChild(o); }); e.value = c[k]; e.onchange = function () { c[k] = e.value; ch(); list(); }; row(t).appendChild(e); }
+    function rng(t, k, a, y) { var r = row(t), e = $('input', 'flex:1;min-width:0;margin:0;padding:0'), v = $('span', 'width:36px;text-align:left;font-size:12px', c[k]); e.type = 'range'; e.min = a; e.max = y; e.value = c[k]; e.oninput = function () { c[k] = +e.value; v.textContent = c[k]; ch(); }; r.appendChild(e); r.appendChild(v); }
+    function num(t, k, emp, bt) {
+      var r = row(t), e = $('input', 'width:70px;margin:0'), w = $('button', BT + 'padding:4px 8px;margin-right:6px', bt); e.value = c[k]; e.placeholder = emp; function set(v) { c[k] = v; e.value = v; ch(); }
+      e.onchange = function () { var v = parseFloat(String(e.value).replace(/[٠-٩]/g, function (q) { return '٠١٢٣٤٥٦٧٨٩'.indexOf(q); }).replace(/[٫,]/, '.')); if (isNaN(v)) return set(k === 'b' ? '' : 0); v = Math.max(0, Math.min(C.N / C.fps, v)); set(k === 'b' && v <= c.a ? '' : v); };
+      w.onclick = function () { var v = Math.round(cur / C.fps * 10) / 10; if (k === 'b' && v <= c.a) return note('لازم يختفي بعد ما يظهر', 1); set(v); }; r.appendChild(e); r.appendChild(w);
+    }
+    text('الاسم', 't', 'سيبه فاضي لو مش عايزه'); text('سطر تحته', 's', 'مثلا: 5 دقايق بالعربية');
+    if (c.k === 'one') { pick('الشكل', 'st', ST); if (c.st !== 'pin' && c.st !== 'arrow') { pick('اتجاه الاسم', 'd', DR); rng('طول الخط', 'l', 50, 500); } } else if (c.p.length > 2) rng('قوة اللون جوه', 'o', 0, 80);
+    rng('الحجم', 'z', 40, 220); var cr = row('الألوان');
+    [['c', 'اللون'], ['f', 'الكلام']].forEach(function (q) { var e = $('input', 'width:44px;height:28px;padding:1px;margin:0 0 0 5px'); e.type = 'color'; e.value = c[q[0]]; e.oninput = function () { c[q[0]] = e.value; ch(); }; cr.appendChild(e); cr.appendChild($('span', 'font-size:12px;margin-left:10px;color:#bbb', q[1])); });
+    num('يظهر عند ث', 'a', '0', 'من اللحظة دي'); num('يختفي عند ث', 'b', 'الآخر', 'عند اللحظة دي');
+    var f = $('div', 'display:flex;flex-wrap:wrap'), q1 = $('button', BT + 'margin:2px 0 0 5px', '🎨 نفس الشكل للكل'); q1.onclick = function () { C.L.forEach(function (o) { ['st', 'd', 'c', 'f', 'z', 'l', 'o'].forEach(function (k) { o[k] = c[k]; }); }); ch(); note('كل الأسماء بقت بنفس الشكل'); }; f.appendChild(q1);
+    if (c.p.some(function (p) { return Object.keys(p).length > 1; })) { var q2 = $('button', BT + 'margin-top:2px', '↩ شيل أقرب تصليح'); q2.onclick = function () { c.p.forEach(function (p) { var K = Object.keys(p); if (K.length > 1) delete p[K.reduce(function (a, y) { return Math.abs(y - cur) < Math.abs(a - cur) ? y : a; })]; }); redo(c, 'اتشال أقرب تصليح للحظة دي'); }; f.appendChild(q2); } b.appendChild(f);
+  }
+  // ---- reading the clip
+  function tmp(td) { var D = window.cep.fs.stat('D:/IT/claude_temp').err ? td : 'D:/IT/claude_temp/tsfx_track'; window.cep.fs.makedir(D); return D; }
+  function fetch() {
+    if (busy || wait) return; wait = busy = true; if (raf) stop(); add = null; note('بقرا الفيديو من أفتر...'); function bad(t) { wait = busy = false; note(t, 1); }
+    ev('TSFX.info2()', function (r) {
+      if (r.indexOf('OK') !== 0) return bad(r.replace('ERR ', '')); var I = r.split('|'); if (!I[4]) return bad('برنامج ffmpeg مش موجود على الجهاز'); var D = tmp(I[6]), id = 't' + Date.now();
+      ev(TRKHOST, function (h) { if (h !== 'OK') return bad('الجزء الخاص بأفتر ما اشتغلش: ' + h); ev('TRKH.clip(30,' + J(D + '/' + id + '_ref.png') + ')', function (q) { if (q.indexOf('OK') !== 0) return bad(err(q)); extract(q.split('|'), I, D, id, bad); }); });
+    });
+  }
+  function rd(p, t, cb) { var r = window.cep.fs.readFile(p, window.cep.encoding.Base64); if (r.err) return cb(null); var im = new Image(); im.onload = function () { cb(im); }; im.onerror = function () { cb(null); }; im.src = 'data:image/' + t + ';base64,' + String(r.data).replace(/\s/g, ''); }
+  function sh(ff, a, max, cb, tick) { var p = window.cep.process.createProcess.apply(window.cep.process, [ff].concat(a)); if (p.err) return cb(); var t = Date.now(), iv = setInterval(function () { var r = window.cep.process.isRunning(p.data); if (r.data && Date.now() - t < max) { if (tick) tick(); return; } clearInterval(iv); cb(); }, 250); }
+  function extract(q, I, D, id, bad) {
+    var o = { path: q[1].replace(/\\/g, '/'), at: +q[2], N: +q[3], inp: +q[4], sp: +q[5], rv: +q[6], W: +q[7], H: +q[8], tb: +q[9], v: +q[10], ph: +q[11], png: q[12].replace(/\\/g, '/'), cut: +q[13], i0: +q[14], len: +q[15], out: +q[16], sid: q[17], M: q[18].split(';').map(function (m) { return m.split(',').map(Number); }), L: [], sel: -1, base: 1, ff: I[4], od: I[5], tmp: D }, files = []; o.tb0 = o.tb; o.stp = TK / o.tb > 40 ? 2 : 1; if (o.stp > 1) { o.N = Math.floor(o.N / 2); o.i0 = Math.round(o.i0 / 2); o.ph = Math.round(o.ph / 2); o.tb *= 2; if (o.M.length > 1) o.M = o.M.filter(function (m, i) { return i % 2 === 0; }); } o.fps = TK / o.tb;
+    function end(t) { files.forEach(function (f) { window.cep.fs.deleteFile(f); }); if (o.png) window.cep.fs.deleteFile(o.png); if (t) bad(t); }
+    var EX = '. صدّره فيديو الأول وبعدين استخدم الملف الجديد'; if (o.rv) return end('الكليب معكوس (Reverse)' + EX); if (Math.abs((o.out - o.inp) / o.sp - o.len) > .15) return end('الكليب عليه تغيير سرعة متدرج (Time Remapping)' + EX); if (o.N < 8) return end('الكليب قصير جدا');
+    var t0 = o.inp + o.i0 / o.fps * o.sp, pre = Math.min(.5, t0), one = D + '/' + id + '_one.jpg'; files.push(one);
+    sh(o.ff, ['-v', 'error', '-y', '-ss', String(t0), '-i', o.path, '-frames:v', '1', '-q:v', '5', one], 30000, function () {
+      rd(one, 'jpeg', function (im) {
+        if (!im) return end('ما قدرتش أقرا ملف الفيديو ده'); o.sw = im.naturalWidth; o.sh = im.naturalHeight;
+        var A = Math.min(960 * 540, 260e6 / o.N), w = 2 * Math.round(Math.min(o.sw, Math.sqrt(A * o.sw / o.sh)) / 2), h = 2 * Math.round(w * o.sh / o.sw / 2), pat = D + '/' + id + '_', i; for (i = 0; i <= o.N; i++) files.push(pat + ('0000' + i).slice(-5) + '.jpg');
+        // same rule as Premiere: at any moment show the source picture that has already started
+        var vf = 'setpts=(PTS-' + (pre + .0005).toFixed(4) + '/TB)/' + o.sp + ',fps=254016000000/' + o.tb + ':round=up:start_time=0,scale=' + w + ':' + h + ':flags=area';
+        sh(o.ff, ['-v', 'error', '-y', '-ss', String(t0 - pre), '-t', String(pre + (o.N + 2) / o.fps * o.sp), '-i', o.path, '-an', '-vf', vf, '-frames:v', String(o.N), '-start_number', '0', '-q:v', '3', pat + '%05d.jpg'], 300000, function () { follow(o, w, h, files, end); }, function () { var k = 0; while (k < o.N && !window.cep.fs.stat(files[1 + k]).err) k += 10; note('بطلع صور الكليب ' + Math.min(99, Math.round(k / o.N * 100)) + '%'); });
+      });
+    });
+  }
+  function follow(o, w, h, files, end) {
+    var S = new TRK.Seq(w, h), c = document.createElement('canvas'), x, i = 0, t0 = Date.now(); c.width = w; c.height = h; x = c.getContext('2d'); o.I = []; o.S = S;
+    (function next() {
+      if (i >= o.N) return fin();
+      rd(files[1 + i], 'jpeg', function (im) {
+        if (!im) { if (i < o.N * .9 || i < 8) return end('صور الكليب طلعت ناقصة'); o.N = i; return fin(); }
+        x.drawImage(im, 0, 0); var d = x.getImageData(0, 0, w, h).data, g8 = new Uint8Array(w * h); for (var k = 0, j = 0; k < g8.length; k++, j += 4) g8[k] = (d[j] * 77 + d[j + 1] * 150 + d[j + 2] * 29) >> 8; S.add(g8); o.I.push(im); i++;
+        if (i % 5 === 0) note('بتابع حركة الكاميرا ' + Math.round(i / o.N * 100) + '%' + (i > 15 ? ' - فاضل حوالي ' + Math.ceil((Date.now() - t0) / i * (o.N - i) / 1000) + ' ثانية' : '')); setTimeout(next, 0);
+      });
+    })();
+    function fin() { S.done(); if (o.png) rd(o.png, 'png', go); else go(null); }
+    function go(ref) {
+      var ws = ''; if (ref && check(o, ref) < .55) ws = '⚠️ شكل الكليب في بريمير مختلف عن الملف الأصلي (غالبا عليه تأثير بيحرك الصورة زي Warp Stabilizer، أو متغطي). لو الأسماء طلعت بعيد، صدّر الكليب فيديو واستخدم الملف الجديد';
+      end(); var cuts = S.cut.filter(function (z) { return z; }).length; o.key = [o.path, Math.round(o.inp * 100), o.i0, o.sp, o.W + 'x' + o.H, o.sid, Math.round(o.at / 1e9)].join('|'); var z = jobs()[o.key];
+      C = o; cur = Math.max(0, Math.min(o.N - 1, o.ph)); if (z) { C.L = z.L; C.old = z.old; C.oldS = z.oldS; } wait = busy = false;
+      opnFonts(function () { C.L.forEach(track); build(); if (ws) note(ws, 1); else if (cuts) note('⚠️ الكليب فيه ' + cuts + ' قطع بين لقطات، والتتبع بيقف عند القطع. قص طبقة الفيديو في أفتر (Ctrl+Shift+D) واشتغل على كل لقطة لوحدها', 1); else note((o.cut ? 'الكليب طويل، فأخدت 30 ثانية من عند المؤشر. ' : '') + (z && z.L.length ? 'رجعتلك الأسماء اللي كنت عاملها' : 'جاهز. دوس "＋ اسم على مكان"')); });
+    }
+  }
+  // compares our picture with what Premiere shows at the playhead; also finds out whether "scale to frame size" is on
+  function check(o, ref) {
+    var w = 240, h = Math.round(w * o.H / o.W), c = document.createElement('canvas'), x, best = -1, bb = 1, keep = C, f = Math.max(0, Math.min(o.N - 1, o.ph)); c.width = w; c.height = h; x = c.getContext('2d'); x.drawImage(ref, 0, 0, w, h); var R = x.getImageData(0, 0, w, h).data; C = o;
+    [1, Math.min(o.W / o.sw, o.H / o.sh)].forEach(function (b) {
+      o.base = b; x.clearRect(0, 0, w, h); base(x, o.I[f], f, w / o.W); var A = x.getImageData(0, 0, w, h).data, n = 0, sa = 0, sb = 0, aa = 0, bq = 0, ab = 0;
+      for (var i = 0; i < A.length; i += 4) { var p = A[i + 3] < 128 ? 0 : A[i + 1], q = R[i + 3] < 128 ? 0 : R[i + 1]; n++; sa += p; sb += q; aa += p * p; bq += q * q; ab += p * q; }
+      var z = (ab - sa * sb / n) / Math.sqrt((aa - sa * sa / n) * (bq - sb * sb / n) + 1e-6); if (z > best + .01) { best = z; bb = b; }
+    }); o.base = bb; C = keep; o.match = best; return best;
+  }
+  // ---- After Effects: the labels become layers (points with keys + shapes + words) instead of a rendered video
+  function make() {
+    if (busy || wait || !C) return; if (raf) stop(); var L = C.L.filter(function (c) { return c.P; }); if (!L.length) return note('ضيف اسم واحد على الأقل', 1); var f0 = C.N, f1 = 0;
+    L.forEach(function (c) { f0 = Math.min(f0, Math.round(c.a * C.fps)); f1 = Math.max(f1, c.b === '' ? C.N : Math.round(c.b * C.fps)); }); f0 = Math.max(0, f0); f1 = Math.min(C.N, f1); if (f1 - f0 < 5) return note('وقت ظهور الأسماء قصير جدا', 1);
+    wait = busy = true; note('بيبني الأسماء في أفتر...'); var r1 = function (v) { return Math.round(v * 10) / 10; };
+    var FP = { OpnDIN: 'DINNextLTArabic-Black', OpnCairo: 'Cairo-Black', Dubai: 'Dubai-Bold', 'Segoe UI': 'SegoeUI-Bold', Tahoma: 'Tahoma-Bold' };
+    var D = { sid: C.sid, key: C.old && C.old !== 'ae' ? C.old : 'k' + Date.now(), fps: C.fps, t0: C.at / TK, f0: f0, font: FP[opt('font', 'OpnCairo')] || 'Cairo-Black', S: [], L: L.map(function (c) {
+      var b = c.b === '' ? C.N / C.fps : c.b, P = c.P.map(function () { return []; }), V = [];
+      for (var f = f0; f < f1; f++) { var s = spot(c, f); s.forEach(function (q, j) { P[j].push([r1(q[0]), r1(q[1])]); }); var o = c.V[f]; o = o * o * (3 - 2 * o); V.push(Math.round(o * 100) / 100); }
+      return { k: c.k, st: c.st, t: c.t || '', s: c.s || '', c: c.c, f: c.f, z: c.z, l: c.l, d: c.d, o: c.o, a: c.a, b: b, P: P, V: V };
+    }) }, sn = opt('snd', 'Pop');
+    if (sn) L.forEach(function (c) { var s = c.k === 'plot' ? 'Pencil_Draw' : sn, q = SFX[s] || { dur: .5, hit: .05 }, d = c.k === 'plot' ? .1 : c.st === 'pin' ? .2 : .4; D.S.push([wav(s), Math.max(0, C.at / TK + c.a + d - q.hit)]); });
+    var p = C.tmp + '/callouts_' + Date.now() + '.json', w = window.cep.fs.writeFile(p, J(D).replace(/[\u007f-\uffff]/g, function (z) { return '\\u' + ('000' + z.charCodeAt(0).toString(16)).slice(-4); }));
+    if (w.err) { wait = busy = false; return note('مش قادر أكتب الملف، راجع المساحة الفاضية على الهارد', 1); }
+    setTimeout(function () {
+      ev('TSFX.trk(' + J(p) + ')', function (r) {
+        window.cep.fs.deleteFile(p); wait = busy = false; if (String(r).indexOf('OK') !== 0) return note(err(r), 1);
+        C.old = D.key; save(); foot(); note('تم ✔ الأسماء بقت طبقات في أفتر فوق الفيديو. كل اسم ليه نقطة 📍 ماشية مع المكان، وتقدر تكتب في النصوص على طول. لو غيّرت هنا دوس "حدّث" وهيبدّل القديم');
+      });
+    }, 30);
+  }
+  function build() {
+    bd.innerHTML = ''; var k = 960 / Math.max(C.W, C.H); cv = $('canvas', 'width:100%;display:block;background:#000;border-radius:4px;cursor:crosshair' + (C.H > C.W ? ';max-width:260px;margin:0 auto' : '')); cv.width = Math.round(C.W * k); cv.height = Math.round(C.H * k); g = cv.getContext('2d'); cv.onmousedown = down; bd.appendChild(cv); msg.style.minHeight = '39px'; bd.appendChild(msg);
+    var r = $('div', 'display:flex;align-items:center;margin:6px 0;direction:ltr'); C.pb = $('button', BT + 'width:38px', '▶'); C.pb.onclick = play; sl = $('input', 'flex:1;min-width:0;margin:0 6px;padding:0'); sl.type = 'range'; sl.min = 0; sl.max = C.N - 1; sl.oninput = function () { seek(+sl.value); }; tm = $('span', 'font-size:12px;white-space:nowrap'); r.appendChild(C.pb); r.appendChild(sl); r.appendChild(tm); bd.appendChild(r);
+    var ab = $('div', 'display:flex;flex-wrap:wrap;margin-bottom:6px'), ft = $('div'); lst = $('div'); bd.appendChild(ab); bd.appendChild(lst); bd.appendChild(ft);
+    foot = function () {
+      ab.innerHTML = ft.innerHTML = ''; function B(t, f, x) { var b = $('button', BT + 'flex:1;margin:0 0 4px 4px;white-space:nowrap;' + (x || ''), t); b.onclick = function () { if (!wait) f(); }; ab.appendChild(b); }
+      function start(kind, t) { if (raf) stop(); add = []; add.kind = kind; foot(); show(); note(t); }
+      if (add) { if (add.kind === 'plot') B('✔ خلصت (' + add.length + ')', function () { if (add.length < 2) return note('محتاج نقطتين على الأقل', 1); commit('plot', add.slice()); }, 'background:#2f6b45'); B('إلغاء', function () { add = null; foot(); show(); note('اتلغى'); }); }
+      else { B('＋ اسم على مكان', function () { start('one', 'دوس على المكان في الصورة. لو سبت الماوس مضغوط هتشوف عدسة مكبرة'); }, 'background:#2d5fb8'); B('▱ حدود أرض / مسافة', function () { start('plot', 'دوس على أركان الأرض بالترتيب (نقطتين بس = خط مسافة). ما تحركش الفيديو وانت بتعلّم'); }); }
+      function sel(t, key, d, L) { var r = $('div', 'display:flex;align-items:center;margin-bottom:5px'), e = $('select', 'flex:1;background:#333;color:#eee;border:1px solid #555;padding:5px'); L.forEach(function (q) { var o = $('option', '', q[1]); o.value = q[0]; e.appendChild(o); }); e.value = opt(key, d); e.onchange = function () { put(key, e.value); show(); }; r.appendChild($('span', 'width:96px;font-size:12px;color:#bbb', t)); r.appendChild(e); ft.appendChild(r); }
+      sel('الخط', 'font', 'OpnCairo', FN); sel('صوت مع كل اسم', 'snd', 'Pop', SN);
+      var m = $('button', BT + 'width:100%;background:#2f6b45;font-weight:700;padding:10px', C.old ? '🔁 حدّث اللي في أفتر' : '✚ ابنيه في أفتر'); m.onclick = make; ft.appendChild(m); say2 = $('div', 'font-size:12px;margin:6px 2px 0;line-height:1.6;min-height:19px'); ft.appendChild(say2);
+      if (C.old) { var m2 = $('button', BT + 'width:100%;margin-top:5px', '✚ حطه نسخة جديدة والقديمة تفضل'); m2.onclick = function () { if (wait || busy) return; C.old = ''; C.oldS = []; make(); }; ft.appendChild(m2); }
+    };
+    sl.disabled = false; foot(); list(); show();
+  }
+  function init() {
+    box = $('div', 'margin:8px 0;border:1px solid #3b4d70;border-radius:5px;background:#202225'); var h = $('div', 'cursor:pointer;background:#2b3a55;padding:9px;border-radius:4px;color:#9cf;font-weight:700'), b = $('div', 'padding:8px'), op = !!localStorage.openTRK; box.appendChild(h); box.appendChild(b);
+    function fold() { h.textContent = (op ? '▾ ' : '◂ ') + '📍 كول أوتس على فيديو درون (تتبع الكاميرا)'; b.style.display = op ? '' : 'none'; }
+    h.onclick = function () { op = !op; if (op) localStorage.openTRK = 1; else { delete localStorage.openTRK; if (raf) stop(); } fold(); if (op && C) show(); }; fold();
+    var bt = $('button', BT + 'width:100%;background:#2d5fb8;padding:10px', '🎞 هات الفيديو المعلَّم عليه في أفتر'); bt.onclick = fetch; b.appendChild(bt); msg = $('div', 'font-size:12px;margin:7px 2px;line-height:1.6;color:#bbb', 'علّم على طبقة فيديو الدرون في الكومبوزيشن ودوس الزرار. بعدها تدوس على أي مبنى أو أرض وتكتب اسمه.'); b.appendChild(msg); bd = $('div'); b.appendChild(bd);
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up); el('l').parentNode.insertBefore(box, el('l'));
+  }
+  init(); return { fetch: fetch, get C() { return C; }, get busy() { return wait; }, seek: seek, make: make, commit: commit, list: list };
+})();

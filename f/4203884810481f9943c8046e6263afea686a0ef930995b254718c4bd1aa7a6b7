@@ -1,0 +1,495 @@
+﻿// After Effects side of the panel: reads the plan written by ae.js and builds the composition.
+var TSFX = (function () {
+  var PIN = "\ud83d\udccd ";
+  function fwd(p) { return String(p).split(String.fromCharCode(92)).join("/"); }
+  function hex(h) { h = String(h || "#ffffff").replace("#", ""); return [parseInt(h.substr(0, 2), 16) / 255, parseInt(h.substr(2, 2), 16) / 255, parseInt(h.substr(4, 2), 16) / 255]; }
+  function P(l, n) { return l.property("ADBE Transform Group").property({ a: "ADBE Anchor Point", p: "ADBE Position", s: "ADBE Scale", o: "ADBE Opacity", r: "ADBE Rotate Z", or: "ADBE Orientation" }[n]); }
+  // keys [[time, value], ...] that slow down into every value
+  function keys(p, L, dim, soft) {
+    for (var i = 0; i < L.length; i++) p.setValueAtTime(L[i][0], L[i][1]); if (soft === false) return;
+    for (i = 1; i <= p.numKeys; i++) { var a = [], b = [], j, n = p.keyInTemporalEase(i).length; for (j = 0; j < n; j++) { a.push(new KeyframeEase(0, 75)); b.push(new KeyframeEase(0, i === 1 ? 12 : 33)); } p.setTemporalEaseAtKey(i, a, b); }
+  }
+  function nm(s) { return '"' + String(s).replace(/["\\]/g, "") + '"'; }
+  function clean(s) { return String(s).replace(/["\\\r\n]/g, " "); }
+  function find(n) { for (var i = 1; i <= app.project.numItems; i++) if (app.project.item(i).name === n) return app.project.item(i); return null; }
+  function uniq(n) { var k = n, i = 2; while (find(k)) k = n + " " + i++; return k; }
+  function file(p) { var f = new File(p); if (!f.exists) throw "ملف ناقص: " + p; return app.project.importFile(new ImportOptions(f)); }
+  var MID = .33; // middle of the letters above the writing line, in letter sizes
+  // the letter size is written in as a number: After Effects 2024 crashes when expressions read text.style next to a counter
+  function anchor(z, ld, src) { var L = src ? "thisComp.layer(" + nm(src) + ")" : "thisLayer"; return "var L = " + L + ", t = L.text.sourceText, r = L.sourceRectAtTime(" + (src ? 0 : "time") + ", false);\n[r.left + r.width / 2, (String(t).split(/[\\r\\n\\x03]/).length - 1) * " + ld / 2 + " - " + MID * z + "]"; }
+  function txt(c, s, font, px, col, name) {
+    var l = c.layers.addText(s), p = l.property("ADBE Text Properties").property("ADBE Text Document"), k; if (/[\u0600-\u06FF]/.test(s)) try { var d0 = p.value; d0.direction = ParagraphDirection.DIRECTION_RIGHT_TO_LEFT; p.setValue(d0); } catch (e) { }
+    for (k = 0; k < 4; k++) { var d = p.value; if (k && d.font === font && Math.abs(d.fontSize - px) < .1) break; style(d, font, px, col); p.setValue(d); } // After Effects sometimes drops the style the first time
+    if (name) l.name = clean(name); P(l, "a").expression = anchor(px, p.value.leading); return l;
+  }
+  function style(d, font, px, col) { d.font = font; d.fontSize = Math.max(1, px); d.applyFill = true; d.fillColor = hex(col); d.applyStroke = false; d.justification = ParagraphJustification.CENTER_JUSTIFY; d.autoLeading = false; d.leading = px * 1.28; d.tracking = 0;
+  }
+  function shadow(l, px, op) { var e = l.property("ADBE Effect Parade").addProperty("ADBE Drop Shadow"); e.property(1).setValue([0, 0, 0, 1]); e.property(2).setValue(op * 2.55); e.property(3).setValue(180); e.property(4).setValue(px * .05); e.property(5).setValue(px * .5); }
+  function grp(l, n) { var g = l.property("ADBE Root Vectors Group").addProperty("ADBE Vector Group"); if (n) g.name = n; return g.property("ADBE Vectors Group"); }
+  function fill(g, c, op) { var f = g.addProperty("ADBE Vector Graphic - Fill"); f.property("ADBE Vector Fill Color").setValue(hex(c)); if (op !== undefined) f.property("ADBE Vector Fill Opacity").setValue(op); return f; }
+  function stroke(g, c, w) { var f = g.addProperty("ADBE Vector Graphic - Stroke"); f.property("ADBE Vector Stroke Color").setValue(hex(c)); f.property("ADBE Vector Stroke Width").setValue(w); return f; }
+  function rect(g, ex, r) { var q = g.addProperty("ADBE Vector Shape - Rect"), i = q.propertyIndex; q.property("ADBE Vector Rect Size").expression = ex; if (r) q.property("ADBE Vector Rect Roundness").setValue(r); return g.property(i); }
+  // background that follows the size of a text. It is parented to the text, so it moves with it
+  function back(c, t, o) {
+    var b = c.layers.addShape(), n = nm(t.name); b.name = "خلفية " + clean(t.name); var g = grp(b);
+    rect(g, "var r = thisComp.layer(" + n + ").sourceRectAtTime(time, false); [r.width + " + o.px * 2 + ", " + o.h + " + Math.max(0, r.height - " + o.h0 + ")]", o.r); if (o.bw) stroke(g, o.bc, o.bw); fill(g, o.bg);
+    b.parent = t; P(b, "a").setValue([0, 0]); P(b, "s").setValue([100, 100]); P(b, "r").setValue(0); P(b, "p").expression = "thisComp.layer(" + n + ").transform.anchorPoint"; P(b, "o").expression = "thisComp.layer(" + n + ").transform.opacity * " + (o.ba === undefined ? 1 : o.ba / 100); b.moveAfter(t); return b;
+  }
+  // every number in the text runs from zero. The words are typed in a plain hidden layer, the visible one counts up to them.
+  // (After Effects 2024 crashes when a layer measures a text that has an expression, so only the plain layer is ever measured)
+  var CNT = ['var k = effect("العداد")(1) / 100, s = String(thisComp.layer("@").text.sourceText);',
+    'k >= 1 ? s : s.replace(/[0-9\\u0660-\\u0669][0-9\\u0660-\\u0669.,\\u066b\\u066c]*/g, function (q) {',
+    '  var m = /[.,\\u066b\\u066c]+$/.exec(q), end = m ? m[0] : "", ar = /[\\u0660-\\u0669]/.test(q);',
+    '  var x = q.slice(0, q.length - end.length).replace(/[\\u0660-\\u0669]/g, function (c) { return String(c.charCodeAt(0) - 1632); }).replace(/\\u066b/g, ".").replace(/\\u066c/g, ",");',
+    '  if (/^0\\d/.test(x) || x.split(".").length > 2) return q;',
+    '  var d = (x.split(".")[1] || "").length, c = (parseFloat(x.replace(/,/g, "")) * k).toFixed(d).split(".");',
+    '  if (x.indexOf(",") > 0) c[0] = c[0].replace(/\\B(?=(\\d{3})+$)/g, ",");',
+    '  var r = c.join("."); if (ar) r = r.replace(/\\d/g, function (z) { return String.fromCharCode(1632 + Number(z)); });',
+    '  return r + end;', '})'].join("\n");
+  var LATER = []; // counting expressions wait until every layer exists: After Effects 2024 can crash if text layers are added while one is alive
+  function counter(c, l, t, d) {
+    var p = l.property("ADBE Text Properties").property("ADBE Text Document"), h = txt(c, p.value.text, p.value.font, p.value.fontSize, "#ffffff", l.name + " - اكتب هنا"); h.enabled = false; h.guideLayer = true; h.label = 2; h.moveAfter(l); var an = anchor(p.value.fontSize, p.value.leading, h.name);
+    var e = l.property("ADBE Effect Parade").addProperty("ADBE Slider Control"); e.name = "العداد"; keys(l.property("ADBE Effect Parade").property("العداد").property(1), [[t, 0], [t + d, 100]]); P(l, "a").expression = ""; LATER.push(function () { P(l, "a").expression = an; l.property("ADBE Text Properties").property("ADBE Text Document").expression = CNT.replace("@", h.name); }); return h;
+  }
+  function typing(l, t, d, soft) {
+    var A = l.property("ADBE Text Properties").property("ADBE Text Animators"), a = A.addProperty("ADBE Text Animator"); a.name = "كتابة"; a = A.property(1); a.property("ADBE Text Animator Properties").addProperty("ADBE Text Opacity").setValue(0);
+    a.property("ADBE Text Selectors").addProperty("ADBE Text Selector"); var s = a.property("ADBE Text Selectors").property(1); keys(s.property("ADBE Text Percent Start"), [[t, 0], [t + d, 100]], 1, !!soft); if (!soft) s.property("ADBE Text Range Advanced").property("ADBE Text Selector Smoothness").setValue(0);
+  }
+  function fadeOut(p, E) { if (E >= 0) { p.setValueAtTime(E, 100); p.setValueAtTime(E + .4, 0); } }
+  // keeps a flat layer on a 3D point, as big as it would be in the real place
+  var STK = 'var c = thisComp.activeCamera, L = thisComp.layer("@"), q = L.toWorld([0, 0, 0]), e = c.toWorld([0, 0, 0]), f = c.toWorldVec([0, 0, 1]), d = (q[0] - e[0]) * f[0] + (q[1] - e[1]) * f[1] + (q[2] - e[2]) * f[2];\n';
+  function stick(l, pt, size, lift, ds, up) { // size = metres for 100 px of text; ds = the same size at any distance
+    var k = "var k = d > 1 ? " + (ds ? size / 100 + " * c.zoom" : size * 10 + " * c.zoom / d") + " / 100 : 0", at = up ? "[0, " + -up * size / 100 + " * d, 0]" : "[0, 0, 0]";
+    P(l, "p").setValue([0, 0]); P(l, "p").expression = STK.replace("@", pt) + k + ", g = L.toComp(" + at + ");\n[g[0] + value[0] * k, g[1] + (value[1] - " + lift + ") * k]"; P(l, "s").expression = STK.replace("@", pt) + k + ";\n[value[0] * k, value[1] * k]";
+  }
+  function build(path) {
+    var f = new File(path), J; f.encoding = "UTF-8"; if (!f.open("r")) return "ERR مش قادر أقرا الخطة"; J = eval("(" + f.read() + ")"); f.close();
+    app.beginUndoGroup("Real Estate"); var made = []; LATER = [];
+    try { var r = make(J, made); app.endUndoGroup(); return r; } catch (e) { for (var i = made.length - 1; i >= 0; i--) try { made[i].remove(); } catch (x) { } app.endUndoGroup(); return "ERR " + e.toString() + (e.line ? " (" + e.line + ")" : ""); }
+  }
+  function make(J, made) {
+    MID = J.mid; var fps = J.num / J.den, dur = J.N / fps, fo = app.project.items.addFolder(uniq("RE " + J.n + " - ملفات")), c = app.project.items.addComp(uniq("RE " + J.n), J.W, J.H, 1, dur, fps), i, j, l, g, h, z, ln, hh, t = []; made.push(fo, c);
+    for (i = 0; i < J.N; i++) t.push(i / fps);
+    function foot(p) { var it = file(p); made.push(it); it.parentFolder = fo; return it; }
+    function point(n) { var l = c.layers.addNull(dur); l.source.name = "نقطة"; l.source.parentFolder = fo; l.name = n; return l; }
+    // films, from the far one to the near one
+    var F = {}, last; for (i = 0; i < J.films.length; i++) { var it = foot(J.films[i].f), k = J.films[i].k; it.name = J.n + " - " + J.films[i].n; it.mainSource.conformFrameRate = fps; if (it.mainSource.hasAlpha) it.mainSource.alphaMode = AlphaMode.STRAIGHT; l = c.layers.add(it); l.name = J.films[i].n; if (k === "neon") l.blendingMode = BlendingMode.ADD; F[k || "film"] = last = l; }
+    if (J.vig) { l = c.layers.add(foot(J.vig)); l.name = "تغميق الأطراف"; }
+    // camera: one key on every frame, the same numbers the picture was drawn with
+    var cam = c.layers.addCamera("كاميرا الدرون", [J.W / 2, J.H / 2]), co = cam.property("ADBE Camera Options Group"), CP = [P(cam, "p"), P(cam, "a")]; cam.autoOrient = AutoOrientType.CAMERA_OR_POINT_OF_INTEREST; co.property("ADBE Camera Depth of Field").setValue(0);
+    CP[0].setValuesAtTimes(t, J.cam.p); CP[1].setValuesAtTimes(t, J.cam.t); if (J.cam.z.length > 1) { CP.push(co.property("ADBE Camera Zoom")); CP[2].setValuesAtTimes(t, J.cam.z); } else co.property("ADBE Camera Zoom").setValue(J.cam.z[0]);
+    for (j = 0; j < 2; j++) for (i = 1; i <= CP[j].numKeys; i++) { CP[j].setInterpolationTypeAtKey(i, KeyframeInterpolationType.LINEAR); CP[j].setSpatialTangentsAtKey(i, [0, 0, 0], [0, 0, 0]); }
+    for (j = 0; j < CP.length; j++) for (i = 0; i < J.cam.cut.length; i++) if (J.cam.cut[i] >= 1) CP[j].setInterpolationTypeAtKey(J.cam.cut[i], KeyframeInterpolationType.HOLD);
+    // points of the place, at the bottom of the list
+    var pn = []; for (i = 0; i < J.pts.length; i++) { var q = J.pts[i]; l = point(PIN + q.n); l.threeDLayer = true; P(l, "a").setValue([0, 0, 0]); if (q.a) P(l, "p").setValuesAtTimes(t, q.a); else P(l, "p").setValue(q.p); l.label = 9; l.guideLayer = true; l.enabled = false; pn.push(l.name); l.moveToEnd(); }
+    // text lying on the ground
+    for (i = 0; i < J.gnd.length; i++) {
+      g = J.gnd[i]; l = txt(c, g.s, J.font, 100, g.c, g.n); l.threeDLayer = true; P(l, "p").setValue(g.p); P(l, "or").setValue([270, 0, 0]); P(l, "r").setValue(g.r); z = g.z * J.S; keys(P(l, "s"), [[g.T, [z * .6, z * .6, 100]], [g.T + g.d, [z, z, 100]]]); keys(P(l, "o"), [[g.T, 0], [g.T + g.d * .6, 100]]); fadeOut(P(l, "o"), g.E); if (g.cnt) counter(c, l, g.T, g.cnt); h = g.over ? last : F.plot || F.film; l.moveBefore(h); 
+    }
+    // signs and names of the services
+    for (i = 0; i < J.lab.length; i++) {
+      g = J.lab[i]; l = txt(c, g.s, J.font, 100, g.c, g.n); ln = g.s.split("\r").length; hh = ln * 128 + g.px * (g.bg ? 1 : .6); stick(l, pn[g.q], g.z, hh / 2, g.ds, g.up);
+      keys(P(l, "s"), [[g.T, [0, 0]], [g.T + g.d * .62, [109, 109]], [g.T + g.d, [100, 100]]]); keys(P(l, "o"), [[g.T, 0], [g.T + .12, 100]], 1, false); fadeOut(P(l, "o"), g.E); var ms = g.cnt ? counter(c, l, g.T, g.cnt) : l;
+      if (g.bg) back(c, l, { px: g.px, h: hh, h0: (ln - 1) * 128 + 110, r: g.rd, bg: g.bg, ba: g.ba, bc: g.bc, bw: g.bw }); else shadow(l, 24, 65);
+      if (g.pin) pinShape(c, l, g.pin, ms);
+    }
+    for (i = 0; i < J.tb.length; i++) box(c, J, J.tb[i], i + 1, pn, dur, point);
+    // texts fixed on the screen
+    for (i = 0; i < J.tt.length; i++) {
+      g = J.tt[i]; l = txt(c, g.s, J.font, g.z, g.c, g.n); P(l, "p").setValue([g.x, g.y]); var A = g.T, d7 = A + .7;
+      if (g.a === "type" || g.a === "wipe") { typing(l, A, g.a === "type" ? Math.max(.6, g.s.length * .05) : .7, g.a === "wipe"); keys(P(l, "o"), [[A, 0], [A + .09, 100]], 1, false); } else keys(P(l, "o"), [[A, 0], [d7, 100]]);
+      if (g.a === "up") keys(P(l, "p"), [[A, [g.x, g.y + g.z * 1.2]], [d7, [g.x, g.y]]]); if (g.a === "pop") keys(P(l, "s"), [[A, [0, 0]], [A + .43, [109, 109]], [d7, [100, 100]]]); if (g.a === "zoom") keys(P(l, "s"), [[A, [160, 160]], [d7, [100, 100]]]); fadeOut(P(l, "o"), g.E);
+      if (g.b) { ln = g.s.split("\r").length; hh = ln * g.z * 1.3 + g.z * .45; back(c, l, { px: g.z * .55, h: hh, h0: (ln - 1) * g.z * 1.28 + g.z * 1.1, r: Math.min(hh / 2, g.z * g.r / 100), bg: g.b, ba: g.o }); } else shadow(l, g.z * .5, 60);
+    }
+    if (J.logo) { l = c.layers.add(foot(J.logo.f)); l.name = "اللوجو"; var w = J.logo.w / J.logo.iw * 100; P(l, "p").setValue([J.logo.x, J.logo.y]); keys(P(l, "s"), [[J.logo.T, [w * .8, w * .8]], [J.logo.T + .43, [w * 1.02, w * 1.02]], [J.logo.T + .7, [w, w]]]); keys(P(l, "o"), [[J.logo.T, 0], [J.logo.T + .5, 100]]); }
+    if (J.osm) { l = txt(c, "\u00a9 OpenStreetMap contributors", "SegoeUI-Semibold", J.osm, "#ffffff", "\u00a9 OpenStreetMap (سيبها)"); P(l, "a").expression = ""; P(l, "a").setValue([0, 0]); var dp = l.property("ADBE Text Properties").property("ADBE Text Document"), dv = dp.value; dv.justification = ParagraphJustification.LEFT_JUSTIFY; dp.setValue(dv); P(l, "p").setValue([J.osm * .94, J.H - J.osm * .82]); P(l, "o").setValue(60); }
+    if (J.wav) { l = c.layers.add(foot(J.wav)); l.name = "الصوت"; l.startTime = J.wavAt || 0; l.moveToEnd(); }
+    for (i = 0; i < LATER.length; i++) LATER[i]();
+    cam.moveToBeginning(); cam.locked = true; c.time = Math.round(dur * .8 * fps) / fps; for (i = 1; i <= c.numLayers; i++) c.layer(i).selected = false; try { c.openInViewer(); } catch (e) { } return "OK|" + c.name + "|" + c.numLayers;
+  }
+  function pinShape(c, l, col, ms) {
+    var b = c.layers.addShape(); b.name = "دبوس " + clean(l.name); var G = grp(b), sh = new Shape(), N = nm(l.name); sh.vertices = [[0, -42], [30, -12], [0, 52], [-30, -12]]; sh.inTangents = [[-17, 0], [0, -17], [0, 0], [0, 24]]; sh.outTangents = [[17, 0], [0, 24], [0, 0], [0, -17]]; sh.closed = true;
+    G.addProperty("ADBE Vector Shape - Group").property("ADBE Vector Shape").setValue(sh); var el = G.addProperty("ADBE Vector Shape - Ellipse"); el.property("ADBE Vector Ellipse Size").setValue([22, 22]); el.property("ADBE Vector Ellipse Position").setValue([0, -12]); G.addProperty("ADBE Vector Filter - Merge").property("ADBE Vector Merge Type").setValue(3); fill(G, col);
+    b.parent = l; P(b, "s").setValue([100, 100]); P(b, "a").setValue([0, 0]); P(b, "p").expression = "var r = thisComp.layer(" + nm(ms.name) + ").sourceRectAtTime(0, false); [r.left + r.width + 50, r.top + r.height / 2]"; P(b, "o").expression = "thisComp.layer(" + N + ").transform.opacity"; b.moveAfter(l);
+  }
+  // box over the building: a small controller layer carries its words, a line ties it to the building
+  function box(c, J, o, n, pn, dur, point) {
+    var A = o.T, z = o.z, hd = o.k === "head" && o.n, h1 = o.n ? (hd ? 76 : 56) * z : 0, h2 = o.v ? 96 * z : 0, h3 = o.s ? 44 * z : 0, h = h1 + h2 + h3 + (hd ? (h2 || h3 ? 26 : 0) : 40) * z, B = "بوكس " + n, l, g, ar = /[\u0600-\u06FF]/.test(String(o.n) + o.v + o.u + o.s), m = 24 * o.U, W1 = [], T0 = A + .6, kids = [];
+    var N = point(B + " - المكان (حرّكه من هنا)"), NN = nm(N.name), PT = nm(pn[o.q]), WF = "function w(n) { return thisComp.layer(n).sourceRectAtTime(0, false).width; }\n"; P(N, "a").setValue([0, 0]); P(N, "p").setValue([0, 0]); N.label = 2;
+    function word(s, px, col, nme, yy) { var q = txt(c, s, J.font, px * z, col, B + " - " + nme); q.parent = N; P(q, "s").setValue([100, 100]); keys(P(q, "p"), [[T0, [0, yy + 22 * z]], [T0 + .5, [0, yy]]]); keys(P(q, "o"), [[T0, 0], [T0 + .4, 100]]); fadeOut(P(q, "o"), o.E); kids.push(q); return q; }
+    var v = -h + (hd ? 0 : 20 * z), vl, ul, sl;
+    if (o.n) { W1.push("w(" + nm(word(o.n, 40, hd ? o.H2 : o.C, "العنوان", v + h1 / 2 + (o.k === "strip" ? 4 * z : 0)).name) + ")"); v += h1; } if (hd) v += 10 * z;
+    if (o.v) {
+      vl = word(o.v, 84, o.V, "الرقم", v + h2 / 2); var vn = nm((o.cnt ? counter(c, vl, T0, o.cnt) : vl).name); W1.push("w(" + vn + ")");
+      if (o.u) { ul = word(o.u, 42, o.C, "الوحدة", v + h2 / 2 + 12 * z); var un = nm(ul.name), sg = ar ? 1 : -1; P(vl, "p").expression = WF + "[value[0] + " + sg + " * (w(" + un + ") + " + 16 * z + ") / 2, value[1]]"; P(ul, "p").expression = WF + "[value[0] - " + sg + " * (w(" + vn + ") + " + 16 * z + ") / 2, value[1]]"; W1[W1.length - 1] = "w(" + vn + ") + w(" + un + ") + " + 16 * z; } v += h2;
+    }
+    if (o.s) W1.push("w(" + nm(word(o.s, 30, o.C, "السطر الصغير", v + h3 / 2).name) + ")");
+    var WX = WF + "var W = Math.max(" + W1.join(", ") + ", 0) + " + 84 * z + ";\n", R = Math.min(h / 2, o.R * z), b = c.layers.addShape(); b.name = B + " - الخلفية"; b.parent = N; P(b, "p").setValue([0, 0]); P(b, "a").setValue([0, 0]); P(b, "s").setValue([100, 100]);
+    if (hd || o.k === "strip") { var hs = hd ? h1 : 9 * z; g = grp(b, "الشريط"); rect(g, WX + "[W, " + h + "]", R).property("ADBE Vector Rect Position").setValue([0, -h / 2]); rect(g, WX + "[W + 4, " + hs + "]", 0).property("ADBE Vector Rect Position").setValue([0, -h + hs / 2]); g.addProperty("ADBE Vector Filter - Merge").property("ADBE Vector Merge Type").setValue(4); fill(g, o.A); }
+    g = grp(b, "الخلفية"); rect(g, WX + "[W, " + h + "]", R).property("ADBE Vector Rect Position").setValue([0, -h / 2]); if (o.w > 0) stroke(g, o.A, o.w * z); fill(g, o.B, o.O);
+    keys(P(b, "s"), [[A + .35, [0, 100]], [A + .9, [100, 100]]]); keys(P(b, "o"), [[A + .35, 0], [A + .4, 100]], 1, false); fadeOut(P(b, "o"), o.E); shadow(b, 44 * z, 45); b.moveAfter(N); for (var i = 0; i < kids.length; i++) kids[i].moveBefore(N);
+    P(N, "p").setValue([o.x, -o.y]); P(N, "p").expression = WX + "var p = thisComp.layer(" + PT + ").toComp([0, 0, 0]);\n[clamp(p[0] + value[0], W / 2 + " + m + ", thisComp.width - W / 2 - " + m + "), clamp(p[1] + value[1], " + (h + m) + ", thisComp.height - " + m + ")]";
+    if (o.N === "no") return;
+    l = c.layers.addShape(); l.name = B + " - الخط"; P(l, "p").setValue([0, 0]); P(l, "a").setValue([0, 0]); var lw = o.L * o.U, G = "var a = thisComp.layer(" + PT + ").toComp([0, 0, 0]), q = thisComp.layer(" + NN + ").toComp([0, 0, 0]); a = [a[0], a[1]]; q = [q[0], q[1]];\n", e1;
+    g = grp(l, "الدايرة"); e1 = g.addProperty("ADBE Vector Shape - Ellipse"); keys(e1.property("ADBE Vector Ellipse Size"), [[A, [0, 0]], [A + .26, [lw * 5.2, lw * 5.2]], [A + .4, [lw * 4.8, lw * 4.8]]]); e1.property("ADBE Vector Ellipse Position").expression = G + "a"; fill(g, o.A);
+    g = grp(l, "النبضة"); e1 = g.addProperty("ADBE Vector Shape - Ellipse"); e1.property("ADBE Vector Ellipse Size").expression = "var u = Math.max(0, time - " + A + ") / 1.6 % 1, s = time < " + A + " ? 0 : " + lw * 4.8 + " + u * " + 52 * o.U + "; [s, s]"; e1.property("ADBE Vector Ellipse Position").expression = G + "a"; stroke(g, o.A, lw * .6).property("ADBE Vector Stroke Opacity").expression = "time < " + A + " ? 0 : 100 * (1 - Math.max(0, time - " + A + ") / 1.6 % 1)";
+    g = grp(l, "الخط"); g.addProperty("ADBE Vector Shape - Group").property("ADBE Vector Shape").expression = G + (o.N === "elbow" ? "var y = (a[1] + q[1]) / 2; createPath([a, [a[0], y], [q[0], y], q], [], [], false)" : "createPath([a, q], [], [], false)"); keys(g.addProperty("ADBE Vector Filter - Trim").property("ADBE Vector Trim End"), [[A, 0], [A + .55, 100]]);
+    var st = stroke(g, o.A, lw); if (o.N === "dash") { var ds = st.property("ADBE Vector Stroke Dashes"); ds.addProperty("ADBE Vector Stroke Dash 1").setValue(lw * 3.5); ds.addProperty("ADBE Vector Stroke Gap 1").setValue(lw * 2.5); } else st.property("ADBE Vector Stroke Line Cap").setValue(2);
+    keys(P(l, "o"), [[Math.max(0, A - .01), 0], [A + .01, 100]], 1, false); fadeOut(P(l, "o"), o.E); shadow(l, 16 * o.U, 50); l.moveAfter(b);
+  }
+  function safe(f) { return function (a, b, c, d, e, g, h, i, j) { try { return f(a, b, c, d, e, g, h, i, j); } catch (x) { return "ERR " + x.toString() + (x.line ? " (" + x.line + ")" : ""); } }; }
+  function comp() { var c = app.project.activeItem; return c && c instanceof CompItem ? c : null; }
+  /*DIST1*/function tools() { var ff = "", L = Folder.userData.parent.fsName + "/Local/Microsoft/WinGet/", c = [new File("C:/ProgramData/TransitionSFX/ffmpeg.exe"), new File(L + "Links/ffmpeg.exe")], pk = new Folder(L + "Packages").getFiles("Gyan.FFmpeg*"), i, j; for (i = 0; pk && i < pk.length; i++) { var b = pk[i].getFiles("ffmpeg-*"); for (j = 0; j < b.length; j++) c.push(new File(b[j].fsName + "/bin/ffmpeg.exe")); } c.push(new File("C:/ffmpeg/bin/ffmpeg.exe")); for (i = 0; i < c.length; i++) if (!ff && c[i].exists) ff = c[i].fsName; var od = Folder.myDocuments.fsName + "/TransitionSFX_Rendered", h = new Folder("C:/ProgramData/TransitionSFX"), td = h.exists ? "C:/ProgramData/TransitionSFX/tmp" : Folder.temp.fsName + "/TransitionSFX"; return ["OK", ff, od, td].join("|").split(String.fromCharCode(92)).join("/"); }
+  function info() {
+    var f = app.project.file; if (!f) return "ERR احفظ مشروع الأفتر الأول (Ctrl+S) عشان الفيديوهات تتحفظ جنبه";
+    var ff = "", L = Folder.userData.parent.fsName + "/Local/Microsoft/WinGet/", c = [new File("C:/ProgramData/TransitionSFX/ffmpeg.exe"), new File(L + "Links/ffmpeg.exe")], pk = new Folder(L + "Packages").getFiles("Gyan.FFmpeg*"), i, j; for (i = 0; pk && i < pk.length; i++) { var b = pk[i].getFiles("ffmpeg-*"); for (j = 0; j < b.length; j++) c.push(new File(b[j].fsName + "/bin/ffmpeg.exe")); } c.push(new File("C:/ffmpeg/bin/ffmpeg.exe")); for (i = 0; i < c.length; i++) if (!ff && c[i].exists) ff = c[i].fsName;
+    return fwd(["OK", f.parent.fsName, ff].join("|"));
+  }
+  function imgdir(n) { return "OK|" + fwd(Folder.myDocuments.fsName) + "/TransitionSFX_AE_" + (n || "Images"); }
+  function points() { var c = comp(), o = []; if (!c) return "ERR افتح كومبوزيشن من اللي عملها البانل الأول"; for (var i = 1; i <= c.numLayers; i++) if (c.layer(i).name.indexOf(PIN) === 0) o.push(c.layer(i).name); return o.length ? "OK|" + o.join("|") : "ERR الكومبوزيشن دي مفيهاش نقط " + PIN; }
+  // selected layers follow a point: the place always, the size only when asked
+  function stickSel(pt, size) {
+    var c = comp(); if (!c) return "ERR افتح الكومبوزيشن الأول"; if (!c.layer(pt)) return "ERR النقطة مش موجودة في الكومبوزيشن دي"; var L = c.selectedLayers, n = 0; if (!L.length) return "ERR علّم على النص أو اللوجو الأول"; app.beginUndoGroup("لزق على نقطة");
+    for (var i = 0; i < L.length; i++) {
+      var l = L[i]; if (l.name.indexOf(PIN) === 0 || l instanceof CameraLayer || l.locked || l.parent || l.threeDLayer || !l.hasVideo) continue; var p = P(l, "p"); if (p.dimensionsSeparated) p.dimensionsSeparated = false; while (p.numKeys) p.removeKey(1); p.setValue([0, 0]); p.expression = 'var p = thisComp.layer("' + pt + '").toComp([0, 0, 0]); [p[0] + value[0], p[1] + value[1]]';
+      if (size) P(l, "s").expression = STK.replace("@", pt) + "var T = " + c.time + ", k = d > 1 ? length(c.position.valueAtTime(T), L.position.valueAtTime(T)) / length(c.position, L.position) * c.zoom / c.zoom.valueAtTime(T) : 0;\n[value[0] * k, value[1] * k]"; n++;
+    }
+    app.endUndoGroup(); return n ? "OK " + n : "ERR الطبقة دي مينفعش تتلزق: لازم تكون 2D ومش مربوطة بطبقة تانية";
+  }
+  function addLabel(pt, s, font, size, bg) {
+    var c = comp(); if (!c) return "ERR افتح الكومبوزيشن الأول"; if (!c.layer(pt)) return "ERR النقطة مش موجودة في الكومبوزيشن دي"; app.beginUndoGroup("نص على نقطة"); var t = c.time, n = "نص على " + pt.replace(PIN, ""), k = n, i = 2; while (c.layer(k)) k = n + " " + i++;
+    var l = txt(c, s.split("|").join("\r"), font, 100, bg ? "#16161a" : "#ffffff", k), ln = s.split("|").length; l.startTime = 0; stick(l, pt, size, ln * 64 + 60); keys(P(l, "s"), [[t, [0, 0]], [t + .36, [109, 109]], [t + .58, [100, 100]]]); if (bg) back(c, l, { px: 42, h: ln * 128 + 42, h0: (ln - 1) * 128 + 110, r: 34, bg: "#ffffff", ba: 95 }); else shadow(l, 24, 65); app.endUndoGroup(); return "OK";
+  }
+  // ---- call outs on filmed footage: every label is a 📍 point that follows the place (keys in the footage's own pixels, parented to it)
+  // and After Effects layers (dot, line, box, words) that read that point. Everything made carries the comment TSFX-TRK:<id>, so "حدّث" can replace it.
+  function rdj(p) { var f = new File(p); f.encoding = "UTF-8"; if (!f.open("r")) throw "مش قادر أقرا " + p; var s = f.read(); f.close(); return eval("(" + s + ")"); }
+  function own(id) { var c = comp(); if (!c) return null; for (var i = 1; i <= c.numLayers; i++) if (c.layer(i).id === id) return c.layer(i); return null; }
+  // the selected video layer, in the shape the tracking part of the panel expects
+  function clipAE(maxSec) {
+    var c = comp(); if (!c) return "ERR افتح الكومبوزيشن اللي فيها الفيديو الأول"; var L = c.selectedLayers, l = L.length === 1 ? L[0] : null;
+    if (!l) { for (var i = 1; i <= c.numLayers && !l; i++) { var q = c.layer(i); if (q.enabled && q.source && q.source.mainSource && q.source.mainSource.file && !q.source.mainSource.isStill && q.hasVideo && q.inPoint <= c.time && q.outPoint > c.time && !/^RE_|_film\.mov$|_hero\.mov$|_plot\.mov$|_over\.mov$|_neon\.mov$/.test(q.source.name)) l = q; } }
+    if (!l || !l.source || !l.source.mainSource || !l.source.mainSource.file || l.source.mainSource.isStill) return "ERR علّم على طبقة الفيديو المتصور في الكومبوزيشن (مش صورة ولا نص)";
+    if (l.timeRemapEnabled) return "ERR الفيديو عليه Time Remap. صدّره فيديو الأول وبعدين استخدم الملف الجديد"; if (l.threeDLayer) return "ERR طبقة الفيديو 3D. خليها 2D الأول";
+    var T = 254016000000, fps = c.frameRate, tb = T / fps, st = l.stretch, sp = 100 / Math.abs(st), a = Math.max(l.inPoint, 0), b = Math.min(l.outPoint, c.duration), n = Math.round((b - a) * fps), m = Math.floor(maxSec * fps), i0 = 0, cut = 0;
+    if (n > m) { cut = 1; i0 = Math.max(0, Math.min(n - m, Math.round((c.time - a) * fps) - 5)); n = m; }
+    function src(t) { return (t - l.startTime) * sp; }
+    return ["OK", fwd(l.source.mainSource.file.fsName), Math.round((a + i0 / fps) * T), n, src(a), sp, st < 0 ? 1 : 0, l.source.width, l.source.height, tb, 0, Math.round((c.time - a) * fps) - i0, "", cut, i0, b - a, src(b), c.id + "_" + l.id].join("|") + "|0.5,0.5,100,100,0,0.5,0.5";
+  }
+  function tag(l, k) { l.comment = "TSFX-TRK:" + k; return l; }
+  function trkBuild(path) {
+    var J = rdj(path), c = comp(); if (!c) return "ERR افتح الكومبوزيشن الأول"; var lid = +String(J.sid).split("_")[1], v = own(lid); if (!v || String(c.id) !== String(J.sid).split("_")[0]) return "ERR الكومبوزيشن المفتوحة مش اللي فيها الفيديو ده. افتحها وجرب تاني";
+    app.beginUndoGroup("كول أوتس"); var made = [];
+    try {
+      for (var i = c.numLayers; i >= 1; i--) if (String(c.layer(i).comment) === "TSFX-TRK:" + J.key) { c.layer(i).locked = false; c.layer(i).remove(); }
+      var U = Math.min(c.width, c.height) / 1080, fps = J.fps, top = v, n;
+      for (n = 0; n < J.L.length; n++) top = label(c, v, J, J.L[n], n + 1, U, fps, made, top);
+      for (n = 0; n < J.S.length; n++) { var s = c.layers.add(file(J.S[n][0])); s.startTime = J.S[n][1]; s.name = "صوت " + (n + 1); tag(s, J.key); s.moveToEnd(); made.push(s); }
+      app.endUndoGroup(); return "OK|" + made.length;
+    } catch (e) { for (var k = made.length - 1; k >= 0; k--) try { made[k].remove(); } catch (x) { } app.endUndoGroup(); throw e; }
+  }
+  // one tracked point: a null in the footage's pixels, with a "ظهور" slider that is 0 while the place is out of the picture
+  function tracked(c, v, J, nmz, pts, vis, made, sid) {
+    var l = c.layers.addNull(), i, t = [], P0 = [], V = [], fps = J.fps, k; l.name = nmz; l.label = 9; l.guideLayer = true; l.enabled = false; P(l, "a").setValue([0, 0]); l.parent = v;
+    for (i = 0; i < pts.length; i++) { t.push(J.t0 + (J.f0 + i) / fps); P0.push(pts[i]); }
+    P(l, "p").setValuesAtTimes(t, P0); for (i = 1; i <= P(l, "p").numKeys; i++) P(l, "p").setInterpolationTypeAtKey(i, KeyframeInterpolationType.LINEAR);
+    var e = l.property("ADBE Effect Parade").addProperty("ADBE Slider Control"); e.name = "ظهور"; var sl = e.property(1), prev = -1, kt = [], kv = [];
+    for (i = 0; i < vis.length; i++) { var q = Math.round(vis[i] * 100); if (!i || q !== prev) { if (i && kt[kt.length - 1] !== t[i - 1]) { kt.push(t[i - 1]); kv.push(prev); } kt.push(t[i]); kv.push(q); } prev = q; }
+    if (kt.length > 1) sl.setValuesAtTimes(kt, kv); else sl.setValue(kv[0]);
+    tag(l, sid); made.push(l); return l;
+  }
+  function S(l) { return l.property("ADBE Root Vectors Group"); }
+  function shp(c, name, sid, made) { var l = c.layers.addShape(); l.name = name; P(l, "a").setValue([0, 0]); P(l, "p").setValue([0, 0]); tag(l, sid); made.push(l); return l; }
+  function words(c, s, px, col, font, name, sid, made) { var l = txt(c, s, font, px, col, name); tag(l, sid); made.push(l); return l; }
+  function ord(L, top) { for (var i = 0; i < L.length; i++) { L[i].moveBefore(top); top = L[i]; } return top; }
+  function label(c, v, J, o, n, U, fps, made, top) {
+    var k = o.z / 100 * U, A = J.t0 + o.a, E = J.t0 + o.b, sid = J.key, base = o.t || o.s || ("مكان " + n), N = "كول أوت " + n + " - " + clean(base).slice(0, 24), Lr = [], i;
+    var vis = "thisComp.layer(@).effect(\"ظهور\")(1) / 100";
+    // ---- plot outline: the corners are points, the shape is drawn through them
+    if (o.k === "plot") {
+      var cn = []; for (i = 0; i < o.P.length; i++) cn.push(tracked(c, v, J, PIN + N + " - ركن " + (i + 1), o.P[i], o.V, made, sid).name);
+      var VS = vis.replace("@", nm(cn[0])), pl = shp(c, N + " - الأرض", sid, made), G = grp(pl, "الأرض"), pg = G.addProperty("ADBE Vector Shape - Group"), ls = [];
+      for (i = 0; i < cn.length; i++) ls.push("thisComp.layer(" + nm(cn[i]) + ").toComp([0, 0])");
+      pg.property("ADBE Vector Shape").expression = "createPath([" + ls.join(", ") + "], [], [], " + (cn.length > 2) + ")";
+      var st = stroke(G, o.c, 6 * k); st.property("ADBE Vector Stroke Line Join").setValue(2); st.property("ADBE Vector Stroke Line Cap").setValue(2);
+      if (cn.length > 2) { var fl = fill(G, o.c, 0); keys(fl.property("ADBE Vector Fill Opacity"), [[A + .8, 0], [A + 1.3, o.o]]); }
+      var tr = G.addProperty("ADBE Vector Filter - Trim"); keys(tr.property("ADBE Vector Trim End"), [[A, 0], [A + 1.1, 100]]); shadow(pl, 14 * U, 50);
+      for (i = 0; i < cn.length; i++) { var dg = grp(pl, "ركن " + (i + 1)), el = dg.addProperty("ADBE Vector Shape - Ellipse"); el.property("ADBE Vector Ellipse Position").expression = ls[i]; keys(el.property("ADBE Vector Ellipse Size"), [[A + .9 * i / cn.length, [0, 0]], [A + .9 * i / cn.length + .3, [16 * k, 16 * k]]]); fill(dg, "#ffffff"); }
+      P(pl, "o").expression = "(time < " + E + " ? 1 : Math.max(0, 1 - (time - " + E + ") / .35)) * " + VS + " * 100"; Lr.push(pl);
+      if (o.t || o.s) {
+        var cx = "var p = [0, 0], q; " + ls.map(function (q) { return "q = " + q + "; p = [p[0] + q[0], p[1] + q[1]];"; }).join(" ") + " p = [p[0] / " + cn.length + ", p[1] / " + cn.length + "];";
+        var hd = c.layers.addNull(); hd.name = N + " - مكان الاسم (حرّكه من هنا)"; hd.label = 2; P(hd, "a").setValue([0, 0]); P(hd, "p").setValue([0, 0]); P(hd, "p").expression = cx + "\n[clamp(p[0] + value[0], " + 160 * U + ", thisComp.width - " + 160 * U + "), clamp(p[1] + value[1], " + 80 * U + ", thisComp.height - " + 80 * U + ")]"; tag(hd, sid); made.push(hd);
+        return ord([hd].concat(Lr, textBlock(c, o, k, J, N, sid, made, hd, A + 1, VS, E, "box")), top);
+      }
+      return ord(Lr, top);
+    }
+    // ---- one place: point, then the label above it
+    var pt = tracked(c, v, J, PIN + N, o.P[0], o.V, made, sid), PN = nm(pt.name), VS2 = vis.replace("@", PN), len = o.l * U, dx = o.d === "r" ? len * .7 : (o.d === "l" ? -len * .7 : 0);
+    var lift = o.st === "pin" ? 34 * k * 3.1 + 14 * k : (o.st === "arrow" ? 140 * k : len);
+    var h2 = c.layers.addNull(); h2.name = N + " - مكان الاسم (حرّكه من هنا)"; h2.label = 2; P(h2, "a").setValue([0, 0]); P(h2, "p").setValue([0, 0]); tag(h2, sid); made.push(h2);
+    P(h2, "p").expression = "var p = thisComp.layer(" + PN + ").toComp([0, 0]), m = " + 26 * U + ";\n[clamp(p[0] + " + (o.st === "pin" || o.st === "arrow" ? 0 : dx) + " + value[0], m + " + 120 * k + ", thisComp.width - m - " + 120 * k + "), Math.max(m + " + 120 * k + ", p[1] - " + lift + " + value[1])]";
+    var OP = "(time < " + E + " ? 1 : Math.max(0, 1 - (time - " + E + ") / .35)) * " + VS2 + " * 100", at = "thisComp.layer(" + PN + ").toComp([0, 0])", hdp = "thisComp.layer(" + nm(h2.name) + ").transform.position";
+    function opac(l) { P(l, "o").expression = OP + " * value / 100"; return l; }
+    var sh = shp(c, N + " - الشكل", sid, made), g, e1; opac(sh); Lr.push(sh);
+    if (o.st === "line" || o.st === "glass" || o.st === "ring" || o.st === "solid") { // the line from the place to the label
+      g = grp(sh, "الخط"); var ln = g.addProperty("ADBE Vector Shape - Group"); ln.property("ADBE Vector Shape").expression = "createPath([" + at + ", " + hdp + "], [], [], false)";
+      var ls2 = stroke(g, o.st === "line" ? o.c : (o.st === "solid" ? o.c : "#ffffff"), (o.st === "solid" ? 6 : 3.2) * k); ls2.property("ADBE Vector Stroke Line Cap").setValue(2); var tr2 = g.addProperty("ADBE Vector Filter - Trim"); keys(tr2.property("ADBE Vector Trim End"), [[A + .15, 0], [A + .55, 100]]);
+    }
+    if (o.st === "line" || o.st === "glass") { // the dot on the place, with a ring that keeps going out
+      g = grp(sh, "النبضة"); e1 = g.addProperty("ADBE Vector Shape - Ellipse"); e1.property("ADBE Vector Ellipse Position").expression = at; e1.property("ADBE Vector Ellipse Size").expression = "var q = ((time - " + A + ") % 1.6) / 1.6, r = " + 22 * k + " * (1 + 2.6 * q); [r, r]"; var ps = stroke(g, o.c, 3.3 * k); ps.property("ADBE Vector Stroke Opacity").expression = "var q = ((time - " + A + ") % 1.6) / 1.6; 80 * (1 - q)";
+      g = grp(sh, "النقطة"); e1 = g.addProperty("ADBE Vector Shape - Ellipse"); e1.property("ADBE Vector Ellipse Position").expression = at; keys(e1.property("ADBE Vector Ellipse Size"), [[A, [0, 0]], [A + .35, [22 * k, 22 * k]]]); fill(g, "#ffffff");
+      g = grp(sh, "النقطة 2"); e1 = g.addProperty("ADBE Vector Shape - Ellipse"); e1.property("ADBE Vector Ellipse Position").expression = at; keys(e1.property("ADBE Vector Ellipse Size"), [[A, [0, 0]], [A + .35, [13.6 * k, 13.6 * k]]]); fill(g, o.c);
+    }
+    if (o.st === "ring") { // two rings lying on the ground around the place
+      for (i = 0; i < 2; i++) { g = grp(sh, i ? "الدايرة الخارجية" : "الدايرة"); e1 = g.addProperty("ADBE Vector Shape - Ellipse"); e1.property("ADBE Vector Ellipse Position").expression = at; keys(e1.property("ADBE Vector Ellipse Size"), [[A, [0, 0]], [A + .6, [140 * k * (i ? 1.3 : 1), 59 * k * (i ? 1.3 : 1)]]]); var rs = stroke(g, o.c, (i ? 3 : 7) * k); if (i) rs.property("ADBE Vector Stroke Opacity").setValue(60); var ds = rs.property("ADBE Vector Stroke Dashes"); ds.addProperty("ADBE Vector Stroke Dash 1").setValue((i ? 10 : 77) * k); ds.addProperty("ADBE Vector Stroke Gap 1").setValue((i ? 12 : 33) * k); ds.addProperty("ADBE Vector Stroke Offset").expression = (i ? "" : "-") + "time * " + 60 * k; }
+    }
+    if (o.st === "pin") { // a map pin that drops on the place, with its shadow
+      g = grp(sh, "ظل الدبوس"); e1 = g.addProperty("ADBE Vector Shape - Ellipse"); e1.property("ADBE Vector Ellipse Position").expression = at; keys(e1.property("ADBE Vector Ellipse Size"), [[A, [0, 0]], [A + .35, [40 * k, 14 * k]]]); fill(g, "#000000", 35);
+      var pin = shp(c, N + " - الدبوس", sid, made), G2 = grp(pin), sp = new Shape(), r0 = 34 * k; sp.vertices = [[0, 0], [-r0, -r0 * 1.95], [0, -r0 * 2.95], [r0, -r0 * 1.95]]; sp.inTangents = [[r0 * .5, -r0 * .9], [0, r0 * .65], [-r0 * .55, 0], [0, -r0 * .55]]; sp.outTangents = [[-r0 * .5, -r0 * .9], [0, -r0 * .55], [r0 * .55, 0], [0, r0 * .65]]; sp.closed = true;
+      G2.addProperty("ADBE Vector Shape - Group").property("ADBE Vector Shape").setValue(sp); var hole = G2.addProperty("ADBE Vector Shape - Ellipse"); hole.property("ADBE Vector Ellipse Size").setValue([r0 * .84, r0 * .84]); hole.property("ADBE Vector Ellipse Position").setValue([0, -r0 * 1.95]); G2.addProperty("ADBE Vector Filter - Merge").property("ADBE Vector Merge Type").setValue(3); fill(G2, o.c);
+      P(pin, "p").expression = "var p = " + at + ", u = Math.max(0, Math.min(1, (time - " + A + ") / .45)); [p[0], p[1] - Math.pow(1 - u, 3) * " + 120 * k + "]"; keys(P(pin, "s"), [[A, [0, 0]], [A + .5, [100, 100]]]); shadow(pin, 14 * U, 50); opac(pin); Lr.push(pin);
+    }
+    if (o.st === "arrow") { // an arrow pointing down at the place, bobbing
+      var ar = shp(c, N + " - السهم", sid, made), G3 = grp(ar), sa = new Shape(), q0 = 30 * k; sa.vertices = [[0, 0], [-q0 * 1.25, -q0 * 1.35], [-q0 * .5, -q0 * 1.35], [-q0 * .5, -q0 * 3.1], [q0 * .5, -q0 * 3.1], [q0 * .5, -q0 * 1.35], [q0 * 1.25, -q0 * 1.35]]; sa.closed = true;
+      G3.addProperty("ADBE Vector Shape - Group").property("ADBE Vector Shape").setValue(sa); fill(G3, o.c); var as = stroke(G3, "#ffffff", 3 * k); as.property("ADBE Vector Stroke Line Join").setValue(2);
+      P(ar, "p").expression = "var p = " + at + ", u = Math.max(0, Math.min(1, (time - " + A + ") / .5)); [p[0], p[1] - " + 14 * k + " - (1 + Math.sin(time * 5)) * " + 11 * k + " - (1 - u) * " + 60 * k + "]"; keys(P(ar, "s"), [[A, [0, 0]], [A + .5, [100, 100]]]); shadow(ar, 14 * U, 60); opac(ar); Lr.push(ar);
+    }
+    return ord([h2].concat(Lr, textBlock(c, o, k, J, N, sid, made, h2, A + (o.st === "pin" ? .3 : .4), VS2, E, o.st)), top);
+  }
+  // the words of a label and what they stand on, all children of the "مكان الاسم" null
+  function textBlock(c, o, k, J, N, sid, made, hd, A, VS, E, st) {
+    var T1 = 50 * k, T2 = 29 * k, two = o.t && o.s, Lr = [], dark = st === "pin" && o.f === "#ffffff" ? "#10151f" : o.f, i;
+    var bh = (o.t ? T1 * 1.12 : 0) + (o.s ? T2 * 1.35 : 0) + 22 * k, base = st === "line" || st === "arrow" || st === "ring" ? -18 * k : -(o.s ? 18 : 20) * k, OP = "(time < " + E + " ? 1 : Math.max(0, 1 - (time - " + E + ") / .35)) * " + VS + " * value";
+    var L1 = null, L2 = null;
+    if (o.s) { L2 = words(c, o.s, T2, st === "pin" ? "#4a5568" : o.f, J.font, N + " - السطر الصغير", sid, made); }
+    if (o.t) { L1 = words(c, o.t, T1, dark, J.font, N + " - الاسم", sid, made); }
+    var ys = [], y = base; if (L2) { ys.push([L2, y - T2 * .35]); y -= T2 * 1.35; } if (L1) ys.push([L1, y - T1 * .35]);
+    for (i = 0; i < ys.length; i++) { var l = ys[i][0]; l.parent = hd; keys(P(l, "p"), [[A + .2, [0, ys[i][1] + 16 * k]], [A + .6, [0, ys[i][1]]]]); keys(P(l, "o"), [[A + .2, 0], [A + .5, 100]]); P(l, "o").expression = OP; if (st === "line" || st === "arrow" || st === "ring") shadow(l, 10 * k, 95); Lr.push(l); }
+    // what the words stand on: a line, a dark glass box, a coloured box or a white card. Its width follows the words
+    var W = "var w = 0; " + [L1, L2].filter(function (q) { return q; }).map(function (q) { return "w = Math.max(w, thisComp.layer(" + nm(q.name) + ").sourceRectAtTime(0, false).width);"; }).join(" ");
+    var b = shp(c, N + " - الخلفية", sid, made); b.parent = hd; P(b, "p").setValue([0, 0]); P(b, "o").expression = OP; var g = grp(b, "الخلفية");
+    if (st === "line") { var u = g.addProperty("ADBE Vector Shape - Group"); u.property("ADBE Vector Shape").expression = W + " var e = w / 2 + " + 10 * k + "; createPath([[-e, 0], [e, 0]], [], [], false)"; stroke(g, o.c, 4 * k); keys(P(b, "s"), [[A, [0, 100]], [A + .45, [100, 100]]]); keys(P(b, "o"), [[A, 0], [A + .05, 100]]); }
+    else if (st === "arrow" || st === "ring") { b.remove(); made.pop(); b = null; }
+    else {
+      var pad = st === "box" ? 20 * k : 24 * k, hh = st === "box" ? (o.t ? T1 * 1.12 : 0) + (o.s ? T2 * 1.35 : 0) + 18 * k : bh, ry = st === "box" ? -hh / 2 + 0 : -bh / 2;
+      var rc = rect(g, W + " [w + " + 2 * pad + ", " + hh + "]", (st === "box" ? 12 : (st === "pin" ? 16 : 14)) * k); rc.property("ADBE Vector Rect Position").setValue([0, ry]);
+      fill(g, st === "glass" ? "#0c1018" : (st === "box" ? "#0a0d14" : (st === "pin" ? "#ffffff" : o.c)), st === "glass" ? 66 : (st === "box" ? 62 : 100));
+      if (st === "glass") { stroke(g, "#ffffff", 1.6 * k).property("ADBE Vector Stroke Opacity").setValue(32); var g2 = grp(b, "الشريط"); var r2 = rect(g2, W + " [w + " + (2 * pad - 20 * k) + ", " + 6 * k + "]", 3 * k); r2.property("ADBE Vector Rect Position").setValue([0, -6 * k + 3 * k]); fill(g2, o.c); }
+      if (st === "box") { for (i = 0; i < Lr.length; i++) { var pp = P(Lr[i], "p"); for (var j = 1; j <= pp.numKeys; j++) pp.setValueAtKey(j, [0, pp.keyValue(j)[1] + hh / 2 - 16 * k]); } }
+      keys(P(b, "s"), [[A, [25, 100]], [A + .45, [100, 100]]]); keys(P(b, "o"), [[A, 0], [A + .25, 100]]); shadow(b, 14 * k, st === "pin" ? 45 : 55);
+    }
+    return (b ? [b] : []).concat(Lr);
+  }
+  // ---- glass captions: a live blur that shows only inside the glass, the glass, and one text layer per word.
+  // Everything made carries the comment TSFX-GLS:<key>|<start>, so "حدّث" and "✏️ عدّل" find it again.
+  var TKS = 254016000000;
+  function glsInfo() { var c = comp(); if (!c) return "ERR افتح الكومبوزيشن الأول"; return ["OK", c.id, c.width, c.height, TKS / c.frameRate, Math.round(c.time * c.frameRate) * TKS / c.frameRate, Math.round(c.duration * TKS)].join("|"); }
+  function glsOf(c, key) { var o = []; for (var i = 1; i <= c.numLayers; i++) if (String(c.layer(i).comment).indexOf("TSFX-GLS:" + key + "|") === 0) o.push(c.layer(i)); return o; }
+  // the caption under the time marker (or the selected one)
+  function glsUnder() {
+    var c = comp(); if (!c) return "ERR افتح الكومبوزيشن الأول"; var L = c.selectedLayers.concat([]), i; for (i = 1; i <= c.numLayers; i++) L.push(c.layer(i));
+    for (i = 0; i < L.length; i++) { var m = /^TSFX-GLS:([^|]+)\|(\d+)/.exec(String(L[i].comment)); if (m && (i < c.selectedLayers.length || L[i].inPoint <= c.time && L[i].outPoint > c.time)) return ["OK", m[1].toLowerCase(), m[2]].join("|"); }
+    return "ERR مفيش كابشن زجاجي عند المؤشر. حط المؤشر فوقه (أو علّم على طبقة منه) ودوس تاني";
+  }
+  // After Effects draws what is under the captions (a small Lossless file), with the old captions of this set hidden
+  function glsGrab(a, b, out, old) {
+    var c = comp(); if (!c) return "ERR افتح الكومبوزيشن الأول"; var rq = app.project.renderQueue, off = [], hid = [], i, it, r = "", f = String(out).replace(/\.\w+$/, "");
+    for (i = 1; i <= rq.numItems; i++) if (rq.item(i).status === RQItemStatus.QUEUED) { rq.item(i).render = false; off.push(rq.item(i)); }
+    if (old) { var L = glsOf(c, old); for (i = 0; i < L.length; i++) if (L[i].enabled) { L[i].enabled = false; hid.push(L[i]); } }
+    try {
+      it = rq.items.add(c); it.timeSpanStart = a / TKS; it.timeSpanDuration = Math.max(1 / c.frameRate, (b - a) / TKS); try { it.setSetting("Resolution", "Quarter"); } catch (e) { }
+      var om = it.outputModule(1); om.applyTemplate("Lossless"); om.file = new File(f + ".avi"); rq.render(); r = om.file.fsName;
+    } catch (e) { r = "ERR " + e.toString(); }
+    try { if (it) it.remove(); } catch (e) { } for (i = 0; i < off.length; i++) try { off[i].render = true; } catch (e) { } for (i = 0; i < hid.length; i++) hid[i].enabled = true;
+    if (r.indexOf("ERR") === 0) return r; return new File(r).exists ? "OK|0|" + fwd(r) : "ERR أفتر ما طلّعش الفيديو";
+  }
+  function glsBuild(path) {
+    var J = rdj(path), c = comp(); if (!c || String(c.id) !== String(J.sid)) return "ERR الكومبوزيشن المفتوحة مش اللي اتعمل فيها الكابشن. افتحها وجرب تاني";
+    app.beginUndoGroup("كابشن زجاجي"); var made = [], old = glsOf(c, J.key), top = null, i;
+    try {
+      for (i = 0; i < old.length; i++) { if (!top || old[i].index < top.index) top = old[i]; } var above = top && top.index > 1 ? c.layer(top.index - 1) : null;
+      for (i = old.length - 1; i >= 0; i--) { old[i].locked = false; old[i].remove(); }
+      var Pp = J.P, U = J.U, TG = "TSFX-GLS:" + J.key + "|" + Math.round(J.t0 * TKS), all = [];
+      for (i = 0; i < J.L.length; i++) all = all.concat(caption(c, J, J.L[i], i + 1, Pp, U, TG, made));
+      for (i = 0; i < J.S.length; i++) { var s = c.layers.add(file(J.S[i][0])); s.startTime = J.S[i][1]; s.name = "صوت كابشن " + (i + 1); s.comment = TG; made.push(s); s.moveToEnd(); }
+      // the whole set sits where the old one was, else on top
+      for (i = all.length - 1; i >= 0; i--) { if (above) all[i].moveAfter(above); else all[i].moveToBeginning(); }
+      app.endUndoGroup(); return "OK|" + made.length;
+    } catch (e) { for (var k = made.length - 1; k >= 0; k--) try { made[k].remove(); } catch (x) { } app.endUndoGroup(); throw e; }
+  }
+  function lumH(h) { var c = hex(h); return (c[0] * .3 + c[1] * .59 + c[2] * .11) * 255; }
+  // one caption; returns its layers, top first
+  function caption(c, J, o, n, Pp, U, TG, made) {
+    var A = J.t0 + o.a, B = J.t0 + o.b, d = o.b - o.a, N = "كابشن " + n, out = [], i, l, g;
+    function mk(l, name) { l.name = name; l.comment = TG; l.inPoint = Math.max(0, A - .02); l.outPoint = B; made.push(l); return l; }
+    // the null everything hangs on: comes in (from below, growing, opening, softly) and leaves
+    var nl = mk(c.layers.addNull(), N + " - المكان (حرّكه من هنا)"); nl.label = 2; P(nl, "a").setValue([0, 0]); P(nl, "p").setValue([o.cx, o.cy]); nl.inPoint = Math.max(0, A - .02); nl.outPoint = B;
+    var en = [[A, 0], [A + o.E, 1]], al = "(function () { var u = (time - " + A + ") / " + (o.E * .6) + ", v = (" + B + " - time) / " + o.X + "; return " + (o.jn ? "1" : "Math.max(0, Math.min(1, u))") + " * " + (o.jx ? "1" : "Math.max(0, Math.min(1, v))") + "; })()";
+    if (!o.jn) { if (Pp.i === "up") { keys(P(nl, "p"), [[A, [o.cx, o.cy + 60 * U]], [A + o.E, [o.cx, o.cy]]]); keys(P(nl, "s"), [[A, [94, 94]], [A + o.E, [100, 100]]]); } else if (Pp.i === "zoom") { keys(P(nl, "s"), [[A, [60, 60]], [A + o.E * .7, [104, 104]], [A + o.E, [100, 100]]]); } }
+    if (!o.jx) keys(P(nl, "s"), [[B - o.X, P(nl, "s").numKeys ? [100, 100] : [100, 100]], [B, [96, 96]]]);
+    var bw = o.w, bh = o.h, wex = Pp.i === "open" && !o.jn ? "var e = 1 - Math.pow(1 - Math.max(0, Math.min(1, (time - " + A + ") / " + (o.E * 1.2) + ")), 3); [" + Math.min(bh, bw) + " + (" + (bw - Math.min(bh, bw)) + ") * e, " + bh + "]" : "[" + bw + ", " + bh + "]";
+    function glassRect(l, gname) { var G = grp(l, gname), q = rect(G, wex, o.r); return G; }
+    // 1. the shape of the glass (used as the matte of the blur)
+    var mt = mk(c.layers.addShape(), N + " - شكل الزجاج"); P(mt, "a").setValue([0, 0]); mt.parent = nl; P(mt, "p").setValue([0, 0]); P(mt, "s").setValue([100, 100]); fill(glassRect(mt, "الزجاج"), "#ffffff");
+    // 2. the blur of the real picture under it
+    var bl = mk(c.layers.addSolid([1, 1, 1], N + " - التغبيش", c.width, c.height, c.pixelAspect), N + " - التغبيش"); bl.adjustmentLayer = true; var fx = bl.property("ADBE Effect Parade");
+    var gb = fx.addProperty("ADBE Gaussian Blur 2"); gb.property(1).setValue(Pp.b * U * (Pp.k === "liquid" ? .6 : 1.1)); try { gb.property(3).setValue(1); } catch (e) { } // repeat edge pixels
+    try { var hs = fx.addProperty("ADBE Vibrance"); hs.property(2).setValue(Pp.k === "liquid" ? 20 : 40); } catch (e) { } // not Color Balance (HLS): it makes coloured blotches on pale pictures
+    if (Pp.k === "liquid" || Pp.e > 50) try { var bz = fx.addProperty("ADBE Bulge"); bz.property(1).setValue(o.w * .52); bz.property(2).setValue(o.h * .55); bz.property(3).expression = "thisComp.layer(" + nm(nl.name) + ").toComp([0, 0])"; bz.property(4).setValue(Pp.e / 100 * .6); } catch (e) { }
+    P(bl, "o").expression = al + " * 100"; bl.setTrackMatte(mt, TrackMatteType.ALPHA); mt.enabled = false;
+    // 3. the glass: tint, a light sheen, the lit rim
+    var gl = mk(c.layers.addShape(), N + " - الزجاج"); P(gl, "a").setValue([0, 0]); gl.parent = nl; P(gl, "p").setValue([0, 0]); P(gl, "s").setValue([100, 100]); P(gl, "o").expression = al + " * 100";
+    var T = Pp.k === "dark" ? "#0a0e16" : (Pp.k === "color" ? Pp.c : "#ffffff"); g = glassRect(gl, "اللون"); fill(g, T, Pp.o);
+    if (lumH(Pp.f) > 128) { g = glassRect(gl, "تغميق عشان الكلام يبان"); fill(g, "#080c14", Pp.k === "dark" ? 10 : 22); } else { g = glassRect(gl, "تفتيح عشان الكلام يبان"); fill(g, "#ffffff", 30); }
+    g = glassRect(gl, "اللمعة"); var gf = g.addProperty("ADBE Vector Graphic - G-Fill"); gf.property("ADBE Vector Grad Start Pt").setValue([0, -bh / 2]); gf.property("ADBE Vector Grad End Pt").setValue([0, bh / 2]); gf.property("ADBE Vector Fill Opacity").setValue(16);
+    if (Pp.k === "strip") { g = grp(gl, "الحرف"); var sp = g.addProperty("ADBE Vector Shape - Group"), s2 = new Shape(); s2.vertices = [[-bw / 2, -bh / 2], [bw / 2, -bh / 2]]; s2.closed = false; sp.property("ADBE Vector Shape").setValue(s2); var sq = g.addProperty("ADBE Vector Shape - Group"), s3 = new Shape(); s3.vertices = [[-bw / 2, bh / 2], [bw / 2, bh / 2]]; s3.closed = false; sq.property("ADBE Vector Shape").setValue(s3); stroke(g, "#ffffff", 2 * U).property("ADBE Vector Stroke Opacity").setValue(70); }
+    else { g = glassRect(gl, "الحرف"); var rs = stroke(g, "#ffffff", 2 * U); rs.property("ADBE Vector Stroke Opacity").setValue(45 + Pp.e * .4); shadow(gl, 34 * U, 30); }
+    // 4. a moving drop of glass under the word being said
+    var lens = null; if (Pp.m === "lens" && o.O.length) {
+      lens = mk(c.layers.addShape(), N + " - الكبسولة"); P(lens, "a").setValue([0, 0]); lens.parent = nl; P(lens, "p").setValue([0, 0]); P(lens, "s").setValue([100, 100]); var lg = grp(lens, "الكبسولة"), lr = lg.addProperty("ADBE Vector Shape - Rect"), lh = o.px * 1.3, kp = [], ks = [];
+      for (i = 0; i < o.O.length; i++) { var w0 = o.O[i]; kp.push([w0.a, [w0.x, w0.y]]); ks.push([w0.a, [w0.w + 24 * U * Pp.z / 100, lh]]); if (i < o.O.length - 1 && o.O[i + 1].y === w0.y) { kp.push([o.O[i + 1].a - .001, [w0.x, w0.y]]); ks.push([o.O[i + 1].a - .001, [w0.w + 24 * U * Pp.z / 100, lh]]); } }
+      var lp = lg.property(lr.propertyIndex); keys(lp.property("ADBE Vector Rect Position"), kp.map(function (q) { return [J.t0 + q[0], q[1]]; })); keys(lp.property("ADBE Vector Rect Size"), ks.map(function (q) { return [J.t0 + q[0], q[1]]; })); lp.property("ADBE Vector Rect Roundness").setValue(Math.min(lh / 2, 4 * U + o.r * .7));
+      fill(lg, Pp.c, 92); stroke(lg, "#ffffff", 1.5 * U).property("ADBE Vector Stroke Opacity").setValue(55);
+      P(lens, "o").expression = "var u = (time - " + o.O[0].a + " - " + J.t0 + ") / .2; Math.max(0, Math.min(1, u)) * " + al + " * 100";
+    }
+    // 5. the words
+    var on = lumH(Pp.c) > 150 ? "#10151f" : "#ffffff", ws = [];
+    for (i = 0; i < o.O.length; i++) {
+      var q = o.O[i], tl = txt(c, q.t, J.font, o.px, Pp.f, N + " - كلمة " + (i + 1) + " - " + clean(q.t)); mk(tl, tl.name); tl.parent = nl; P(tl, "p").setValue([q.x, q.y]);
+      var fc = null; if (Pp.m === "col" || Pp.m === "lens") { var ef = tl.property("ADBE Effect Parade").addProperty("ADBE Fill"); fc = null; for (var y2 = 1; y2 <= ef.numProperties && !fc; y2++) if (ef.property(y2).propertyValueType === PropertyValueType.COLOR) fc = ef.property(y2); var hi = Pp.m === "col" ? Pp.c : on, ta = J.t0 + q.a, tb = i === o.O.length - 1 ? B + 1 : J.t0 + q.b; fc.setValuesAtTimes([0, ta, tb], [hex(Pp.f).concat([1]), hex(hi).concat([1]), hex(Pp.f).concat([1])]); for (var z = 1; z <= fc.numKeys; z++) fc.setInterpolationTypeAtKey(z, KeyframeInterpolationType.HOLD); }
+      if (Pp.m === "word") { keys(P(tl, "o"), [[J.t0 + q.a * .8 + (q.a - o.a) * 0, 0], [J.t0 + q.a + .18, 100]]); keys(P(tl, "p"), [[J.t0 + q.a, [q.x, q.y + o.px * .35]], [J.t0 + q.a + .22, [q.x, q.y]]]); P(tl, "o").expression = "value * " + al; }
+      else P(tl, "o").expression = "var u = (time - " + (A + (o.jn ? 0 : Math.min(.18, o.E * .5) * .6)) + ") / .2; Math.max(0, Math.min(1, u)) * " + al + " * 100";
+      if (lumH(Pp.f) > 128) shadow(tl, 7 * U, 40); ws.push(tl);
+    }
+    out = ws.reverse(); if (lens) out.push(lens); out.push(gl); out.push(bl); out.push(mt); out.push(nl); return out;
+  }
+  function info2() { var r = info(); if (r.indexOf("OK") !== 0) return r; var q = r.split("|"); return ["OK", q[1], "", "", q[2], q[1], fwd(Folder.temp.fsName)].join("|"); }
+  // ---- stage 3: everything the Premiere panel puts on the timeline, put in the open composition instead.
+  // Drawn pieces come as .mov files (made by the panel) and become layers at the time marker; effects go on the layer itself.
+  var TK3 = 254016000000;
+  function c3() { var c = comp(); if (!c) throw "افتح الكومبوزيشن الأول (دبل كليك عليها)"; return c; }
+  function vertical3() { var c = comp(); return c && c.height > c.width ? "1" : "0"; }
+  // like Premiere's info: OK|W|H|frame length in ticks|ffmpeg|folder for the made files|temp folder (the panel makes the folders)
+  function info3() {
+    var c = c3(), r = info(), ff = r.indexOf("OK") === 0 ? r.split("|")[2] : "", f = app.project.file, od = (f ? fwd(f.parent.fsName) : fwd(Folder.myDocuments.fsName)) + "/TSFX_Rendered";
+    return ["OK", c.width, c.height, Math.round(TK3 / c.frameRate), ff, od, fwd(Folder.temp.fsName) + "/TransitionSFX"].join("|");
+  }
+  function pos3() { var c = comp(); return c ? String(Math.round(c.time * TK3)) : "0"; }
+  function canPlace3() { c3(); return "OK"; }
+  // a file brought in once and kept in a "Transition SFX" folder of the project
+  function item3(p) {
+    var f = new File(p), i, it; if (!f.exists) return null;
+    for (i = 1; i <= app.project.numItems; i++) { it = app.project.item(i); if (it instanceof FootageItem && it.mainSource && it.mainSource.file && fwd(it.mainSource.file.fsName).toLowerCase() === fwd(f.fsName).toLowerCase()) return it; }
+    var bin = null; for (i = 1; i <= app.project.numItems; i++) if (app.project.item(i) instanceof FolderItem && app.project.item(i).name === "Transition SFX") bin = app.project.item(i);
+    if (!bin) bin = app.project.items.addFolder("Transition SFX"); it = app.project.importFile(new ImportOptions(f)); it.parentFolder = bin; return it;
+  }
+  function nice(p) { return decodeURI(new File(p).name).replace(/\.\w+$/, "").replace(/_\d{10,}$/, "").replace(/_/g, " "); }
+  // the sound goes in as its own layer, its hit on "at" (seconds)
+  function sound3(c, wav, hit, at) {
+    if (!wav) return null; var it = item3(wav); if (!it) throw "ملف الصوت مش موجود: " + wav;
+    var l = c.layers.add(it); l.startTime = at - hit; if (l.inPoint < 0) l.inPoint = 0; l.name = "صوت - " + nice(wav); l.moveToEnd(); return l;
+  }
+  function place3(p, dur, scale, at, wav, hit, wdur, off) {
+    var c = c3(), t = at * 1 / TK3, it = item3(p); if (!it) return "ERR الملف مش موجود: " + p;
+    app.beginUndoGroup("Transition SFX");
+    try { var l = c.layers.add(it); l.startTime = t; l.outPoint = Math.min(c.duration, t + dur * 1); if (scale * 1 !== 100) P(l, "s").setValue([scale * 1, scale * 1]); l.name = nice(p); sound3(c, wav, hit * 1, t + off * 1); }
+    finally { app.endUndoGroup(); }
+    return "OK";
+  }
+  // ---- layers of filmed or drawn material (not sounds, not texts, not shapes, not ours)
+  function film3(l) { return l.enabled && l.hasVideo && l.source && (l.source instanceof CompItem || (l.source.mainSource && !(l.source.mainSource instanceof SolidSource))) && !l.adjustmentLayer && !l.guideLayer && String(l.comment).indexOf("TSFX-") !== 0 && !(l.source.parentFolder && l.source.parentFolder.name === "Transition SFX"); }
+  function under3(c, t) {
+    var S = c.selectedLayers, i; for (i = 0; i < S.length; i++) if (S[i].hasVideo && S[i].inPoint <= t + .001 && S[i].outPoint > t) return S[i];
+    for (i = 1; i <= c.numLayers; i++) { var l = c.layer(i); if (film3(l) && l.inPoint <= t + .001 && l.outPoint > t) return l; } return null;
+  }
+  // the cut nearest the time marker: a layer that ends where another begins (2 s around at most)
+  function cut3(c, t) {
+    var best = null, i, j; for (i = 1; i <= c.numLayers; i++) { var a = c.layer(i); if (!film3(a)) continue; for (j = 1; j <= c.numLayers; j++) { var b = c.layer(j); if (i === j || !film3(b) || Math.abs(a.outPoint - b.inPoint) > 1.5 / c.frameRate) continue; var d = Math.abs(b.inPoint - t); if (d <= 2 && (!best || d < best.d)) best = { a: a, b: b, at: b.inPoint, d: d }; } }
+    return best;
+  }
+  // Premiere effect -> After Effects: same effect, its settings one place later; spots on the picture go from 0..1 to pixels
+  function fx3(l, list, anchor) {
+    var w = l.source ? l.source.width : l.containingComp.width, h = l.source ? l.source.height : l.containingComp.height, n, s, p, k, E = l.property("ADBE Effect Parade");
+    for (n = 0; n < list.length; n++) {
+      var d = list[n], m = d.m.replace(/^AE\./, "").replace(/^ADBE Geometry$/, "ADBE Geometry2"), e, rep = m === "PR.ADBE Replicate", crop = m === "ADBE AECrop";
+      if (rep) m = "ADBE Tile"; if (crop) m = "ADBE Linear Wipe"; if (!E.canAddProperty(m)) return "ERR التأثير مش موجود في أفتر: " + d.e; e = E.addProperty(m);
+      function to(i) { return e.property(Number(i) + 1); }
+      function val(q, v) { if (v === true || v === false) return v ? 1 : 0; if (q.propertyValueType === PropertyValueType.TwoD_SPATIAL && v.length === 2) return [v[0] * w, v[1] * h]; return v; }
+      if (rep) { var cnt = d.set[0] || 2; e.property(2).setValue(100 / cnt); e.property(3).setValue(100 / cnt); continue; }
+      if (crop) { e.property(2).setValue(270); for (k in d.keys) { var KC = d.keys[k], kt = [], kv = []; for (p = 0; p < KC.length; p++) { kt.push(anchor + KC[p][0]); kv.push(KC[p][1]); } if (Number(k) === 2) e.property(1).setValuesAtTimes(kt, kv); } continue; }
+      for (s in d.set) { var q = to(s); if (q) q.setValue(val(q, d.set[s])); }
+      for (p in d.keys) {
+        var pr = to(p), K = d.keys[p], T = [], V = []; if (!pr) continue;
+        for (k = 0; k < K.length; k++) { T.push(anchor + K[k][0]); V.push(val(pr, K[k][1])); } pr.setValuesAtTimes(T, V);
+        if (d.hold) for (k = 1; k <= pr.numKeys; k++) pr.setInterpolationTypeAtKey(k, KeyframeInterpolationType.HOLD);
+      }
+    }
+    return "OK";
+  }
+  function fit3(list, len) { var o = [], i, p, j; for (i = 0; i < list.length; i++) { var d = list[i], k = {}; for (p in d.keys) { var K = d.keys[p], L = []; for (j = 0; j < K.length; j++) L.push([K[j][0] * len, K[j][1]]); k[p] = L; } o.push({ e: d.e, m: d.m, set: d.set, hold: d.hold, keys: k }); } return o; }
+  function clipfx3(cf, name, wav, hit, dur, at, posTicks) {
+    var c = c3(), t = posTicks ? posTicks * 1 / TK3 : c.time, l, anchor, r, b = null;
+    if (cf.a === "cut") { var ct = cut3(c, t); if (!ct) return "ERR قرّب المؤشر من قطع بين طبقتين ورا بعض (واحدة بتخلص والتانية بتبدأ)"; l = ct.a; b = ct.b; anchor = ct.at; }
+    else { l = under3(c, t); if (!l) return "ERR حط المؤشر فوق طبقة فيديو (أو علّم عليها)"; anchor = t; if (cf.a === "in") anchor = l.inPoint; if (cf.a === "out") anchor = Math.max(l.inPoint, l.outPoint - cf.len); }
+    app.beginUndoGroup(name);
+    try {
+      r = fx3(l, cf.fit ? fit3(cf.fx, l.outPoint - l.inPoint) : cf.fx, anchor); if (r !== "OK") return r;
+      if (b) { r = fx3(b, cf.fx2, anchor); if (r !== "OK") return r; }
+      if (wav) sound3(c, wav, hit * 1, anchor + at * 1);
+    } finally { app.endUndoGroup(); }
+    return "OK " + name;
+  }
+  // the picture stops for "dur" seconds: a copy of the layer that holds the frame at the time marker
+  function freeze3(dur, wav, hit, wdur, off) {
+    var c = c3(), t = c.time, l = under3(c, t); if (!l) return "ERR حط المؤشر فوق طبقة فيديو";
+    app.beginUndoGroup("Freeze");
+    try {
+      var z = l.duplicate(); z.name = l.name + " - صورة واقفة"; z.timeRemapEnabled = true; var tr = z.property("ADBE Time Remapping"), st = tr.valueAtTime(t, false), k;
+      tr.setValueAtTime(t, st); for (k = tr.numKeys; k >= 1; k--) if (Math.abs(tr.keyTime(k) - t) > .0001) tr.removeKey(k); tr.setInterpolationTypeAtKey(1, KeyframeInterpolationType.HOLD); z.inPoint = t; z.outPoint = Math.min(c.duration, t + dur * 1); z.moveBefore(l); sound3(c, wav, hit * 1, t + off * 1);
+    } finally { app.endUndoGroup(); }
+    return "OK";
+  }
+  // ready overlay transitions ('o'), at the nearest cut or at the time marker
+  function run3(kind, name, media, hit, dur, tdur, wav, whit, wdur) {
+    var c = c3(); if (kind !== "o") return "ERR انتقالات بريمير مش موجودة في أفتر";
+    var ct = cut3(c, c.time), at = ct ? ct.at : c.time, it = item3(media); if (!it) return "ERR ملف الانتقال مش موجود: " + media;
+    app.beginUndoGroup(name);
+    try {
+      var l = c.layers.add(it), s = Math.max(c.width / it.width, c.height / it.height) * 100; l.startTime = at - hit * 1; l.name = name; P(l, "s").setValue([s, s]); if (l.hasAudio) l.audioEnabled = false;
+      sound3(c, wav, whit * 1, at);
+    } finally { app.endUndoGroup(); }
+    return "OK " + name;
+  }
+  // ---- ready colours: Lumetri Color (+ Color Balance) with our values, on the chosen layers. Ours are known by their names.
+  var CLN = "TSFX ألوان", CBN = "TSFX توازن", CLK = [15, 16, 20, 21, 22, 23, 24, 25, 17, 39, 41, 42, 109]; // temperature, tint, exposure, contrast, highlights, shadows, whites, blacks, saturation, faded film, vibrance, saturation 2, vignette
+  function colPick(how, ids) {
+    var c = c3(), R = [], i, t = c.time;
+    if (how === "ids") { var m = {}; for (i = 0; i < ids.length; i++) m[ids[i]] = 1; for (i = 1; i <= c.numLayers; i++) if (m[c.layer(i).id]) R.push(c.layer(i)); return R; }
+    if (how === "all") { for (i = 1; i <= c.numLayers; i++) { var a = c.layer(i); if (film3(a) && !a.locked && !/\.(png|psd|webp|tif|tiff)$/i.test(a.source.name) && !(a.source.mainSource && a.source.mainSource.file && /TSFX_Rendered|TransitionSFX/i.test(a.source.mainSource.file.fsName))) R.push(a); } return R; }
+    var S = c.selectedLayers; for (i = 0; i < S.length; i++) if (!S[i].locked && (S[i].hasVideo || S[i].adjustmentLayer)) R.push(S[i]); if (R.length) return R;
+    var u = under3(c, t); if (u && !u.locked) R.push(u); return R;
+  }
+  function colOurs(l) { var E = l.property("ADBE Effect Parade"), o = { L: null, B: null }; for (var i = 1; i <= E.numProperties; i++) { if (E.property(i).name === CLN) o.L = E.property(i); if (E.property(i).name === CBN) o.B = E.property(i); } return o; }
+  function colPut(p, v) { if (p.numKeys) while (p.numKeys) p.removeKey(1); if (p.expression) p.expression = ""; p.setValue(v); }
+  function colApply(how, ids, l, b) {
+    var R = colPick(how, ids), done = [], bad = 0, i, j; if (!R.length) return "ERR clip"; app.beginUndoGroup("ألوان جاهزة");
+    try {
+      for (i = 0; i < R.length; i++) { var y = R[i], o = colOurs(y), E = y.property("ADBE Effect Parade"); try {
+        if (!o.L) { o.L = E.addProperty("ADBE Lumetri"); o.L.name = CLN; o = colOurs(y); }
+        if (b && !o.B) { o.B = E.addProperty("ADBE Color Balance 2"); o.B.name = CBN; o.B.property(10).setValue(1); o = colOurs(y); } else if (!b && o.B) { o.B.remove(); o = colOurs(y); }
+        for (j = 0; j < CLK.length; j++) colPut(o.L.property(CLK[j]), l[j]); if (b && o.B) for (j = 0; j < 9; j++) colPut(o.B.property(j + 1), b[j]); done.push(y.id); } catch (e) { bad++; } }
+    } finally { app.endUndoGroup(); }
+    return done.length ? "OK|" + done.length + "|" + bad + "|" + done.join(",") + "|" + comp().id : "ERR fx";
+  }
+  function colClear(how, ids) { var R = colPick(how, ids), n = 0; if (!R.length) return "ERR clip"; app.beginUndoGroup("شيل الألوان"); for (var i = 0; i < R.length; i++) { var o = colOurs(R[i]); if (!o.L && !o.B) continue; if (o.B) o.B.remove(); o = colOurs(R[i]); if (o.L) o.L.remove(); n++; } app.endUndoGroup(); return n ? "OK|" + n : "ERR none"; }
+  // the picture at the time marker without our colours, for the small previews
+  function colFrame(png) {
+    var c = c3(), off = [], i, j; if (!under3(c, c.time)) return "ERR clip";
+    for (i = 1; i <= c.numLayers; i++) { var o = colOurs(c.layer(i)); if (o.L && o.L.enabled) { o.L.enabled = false; off.push(o.L); } if (o.B && o.B.enabled) { o.B.enabled = false; off.push(o.B); } }
+    var f = new File(png); try { c.saveFrameToPng(c.time, f); for (j = 0; j < 100 && !(f.exists && f.length > 0); j++) $.sleep(100); $.sleep(200); } finally { for (i = 0; i < off.length; i++) off[i].enabled = true; }
+    return f.exists && f.length > 0 ? "OK|" + fwd(f.fsName) : "ERR pic";
+  }
+  return { info3: safe(info3), pos3: safe(pos3), canPlace3: safe(canPlace3), place3: safe(place3), clipfx3: safe(clipfx3), freeze3: safe(freeze3), vertical3: safe(vertical3), run3: safe(run3), colApply: safe(colApply), colClear: safe(colClear), colFrame: safe(colFrame), trk: safe(trkBuild), gls: safe(glsBuild), info2: safe(info2), trkClip: safe(clipAE), glsInfo: safe(glsInfo), glsGrab: safe(glsGrab), glsUnder: safe(glsUnder), build: safe(build), info: safe(info), tools: safe(tools), imgdir: safe(imgdir), points: safe(points), stick: safe(stickSel), addLabel: safe(addLabel) };
+})();
+var COLH = { apply: TSFX.colApply, clear: TSFX.colClear, frame: TSFX.colFrame };
+var TRKH = { clip: TSFX.trkClip };
+var GLSH = { info: TSFX.glsInfo, grab: TSFX.glsGrab, under: TSFX.glsUnder };

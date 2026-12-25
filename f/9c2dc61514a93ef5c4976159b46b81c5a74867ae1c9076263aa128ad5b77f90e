@@ -1,0 +1,69 @@
+// Activation, remote lock and updates for the copies given to other people. The panel's own scripts load only after the check.
+// It only ever stops the panel. It never touches projects or videos.
+var GATE = (function () {
+  var BASE = 'https://raw.githubusercontent.com/agaber2806-source/transition-panel/main/', PUB = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyWJOYRu/APPYJR5zXgQpFSnbHOvxodSUCTrcxLOU6l64Bkc64r9sfLnGiVXt5XwsoHFSxZhf0RwRqzRBUTOzT9URSO6AKGTDdoH9R917KrCe0Z9cuICN1P7nAY3k9ZljPsbkfuWBxm3RMpJasd/N6loRFegBJA1QTK9Om+9W0A6NayyUWgOQIDnKeh96rfY9mCiWi+bRFDfW/VTsAYFfS2XqeO5EGhYFdAFicv/1OhEoug6nejoxxRh5SDkKd6xTPNm0bHqp99TK9jLXsST8QQzG8NpV+ULRml4xB+rmpnz4OiLXy4fNWgBnvRzQXcILbN9VxGPHmzHZ5y85BCqmFwIDAQAB', VER = '1.0.0', DAYS = 3, H = 'C:/ProgramData/TransitionSFX', me = document.currentScript, LOAD = me.getAttribute('data-load').split(','), CF = H + '/gate_cache.json';
+  var app = 'PPRO', id = '', C = null, opened = false, wall = null, bar = null, busy = false, state = '', fs = window.cep.fs, B64 = window.cep.encoding.Base64;
+  try { app = JSON.parse(window.__adobe_cep__.getHostEnvironment()).appName || app; } catch (e) {}
+  var ROOT = decodeURIComponent(location.pathname).replace(/^\/([A-Za-z]:)/, '$1').replace(/\/[^\/]*$/, '');
+  function $(t, s, x) { var e = document.createElement(t); if (s) e.style.cssText = s; if (x !== undefined) e.textContent = x; return e; }
+  function u8(b) { var s = atob(String(b).replace(/\s/g, '')), n = s.length, u = new Uint8Array(n); while (n--) u[n] = s.charCodeAt(n); return u; }
+  function b64(u) { var s = ''; for (var i = 0; i < u.length; i += 32768) s += String.fromCharCode.apply(null, u.subarray(i, i + 32768)); return btoa(s); }
+  function hex(b) { return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); }
+  function sha(u) { return crypto.subtle.digest('SHA-256', u).then(hex); }
+  function txt(s) { return new TextEncoder().encode(s); }
+  // only what the owner signed is believed
+  function open1(o) { return crypto.subtle.importKey('spki', u8(PUB), { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']).then(function (k) { return crypto.subtle.verify('RSASSA-PKCS1-v1_5', k, u8(o.s), txt(o.p)); }).then(function (ok) { if (!ok) throw Error('sign'); return JSON.parse(o.p); }); }
+  function get(p, kind) { var a = new AbortController(), t = setTimeout(function () { a.abort(); }, kind === 'bin' ? 120000 : 12000); return fetch(BASE + p, { signal: a.signal, cache: 'no-store' }).then(function (r) { if (!r.ok) throw Error('http ' + r.status); return kind === 'bin' ? r.arrayBuffer() : r.json(); }).then(function (x) { clearTimeout(t); return x; }, function (e) { clearTimeout(t); throw e; }); }
+  // a short number that stands for this computer; the Windows number itself never leaves it
+  function device() {
+    fs.makedir(H); fs.makedir(H + '/tmp');
+    function once() {
+      return new Promise(function (ok) {
+        var p = window.cep.process.createProcess('C:/Windows/System32/reg.exe', 'query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid', '/reg:64'), o = '', n = 0; if (p.err) return ok('');
+        // the text can arrive after the program has already ended, so keep reading for up to 3 seconds
+        (function eat() { try { window.cep.process.stdout(p.data, function (d) { o += d || ''; }); } catch (e) {} var m = /MachineGuid\s+REG_SZ\s+([0-9a-f-]{36})/i.exec(o); if (m) ok(m[1].toLowerCase()); else if (++n > 60) ok(''); else setTimeout(eat, 50); })();
+      });
+    }
+    return once().then(function (g) { return g || once(); }).then(function (g) { return g || once(); }).then(function (g) { if (!g) throw Error('device'); return sha(txt('TSFX-ID|' + g)); }).then(function (h) { return h.slice(0, 12).toUpperCase().replace(/(.{4})(?=.)/g, '$1-'); });
+  }
+  function stamp(t) { return sha(txt(t + '|' + id + '|TSFX')); }
+  function cached() { var r = fs.readFile(CF), o; try { o = JSON.parse(r.data); } catch (e) { return Promise.resolve(null); } return Promise.all([open1(o.c), stamp(o.t)]).then(function (z) { return z[1] === o.h ? { c: z[0], t: o.t } : { c: z[0], t: 0 }; }).catch(function () { return null; }); }
+  function check() {
+    return cached().then(function (old) {
+      return get('control.json?x=' + Date.now()).then(function (o) { return open1(o).then(function (c) { if (old && c.seq < old.c.seq) c = old.c; else { var t = Date.now(); stamp(t).then(function (h) { fs.writeFile(CF, JSON.stringify({ c: o, t: t, h: h })); }); } C = c; return c.dev[id] === 1 ? 'on' : c.dev[id] === 0 ? 'off' : 'new'; }); }).catch(function (e) {
+        if (!old) return 'net'; C = old.c; if (old.c.dev[id] === 0) return 'off'; if (old.c.dev[id] !== 1) return 'net'; var d = Date.now() - old.t; return d > -3600000 && d < DAYS * 86400000 ? 'on' : 'net';
+      });
+    });
+  }
+  var MSG = { 'new': ['البانل محتاج تفعيل', 'ابعت الرقم ده لصاحب البانل عشان يفعّلهولك، وبعدها دوس "جرّب تاني".'], off: ['البانل مقفول على الجهاز ده', 'كلم صاحب البانل وابعتله الرقم ده.'], net: ['البانل محتاج نت', 'لازم يتصل بالنت مرة كل ' + DAYS + ' أيام على الأقل. اتأكد من النت ودوس "جرّب تاني".'], err: ['حصلت مشكلة في التفعيل', 'اقفل البرنامج وافتحه تاني. لو اتكررت، صوّر الشاشة وابعتها لصاحب البانل.'] };
+  function show(s) {
+    state = s; if (wall) wall.remove(); if (s === 'on') { wall = null; return; } var m = MSG[s] || MSG.err; wall = $('div', 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:99999;background:#1d1f22;padding:26px 18px;text-align:center;overflow:auto;line-height:1.8');
+    wall.appendChild($('div', 'font-size:34px', s === 'net' ? '🌐' : '🔒')); wall.appendChild($('div', 'font-size:17px;font-weight:700;color:#fff;margin:6px 0', m[0])); wall.appendChild($('div', 'color:#bbb', m[1]));
+    if (id) { var n = $('input', 'text-align:center;font:700 18px Consolas,monospace;color:#9cf;direction:ltr;margin:14px 0 6px'); n.readOnly = true; n.value = id; n.onclick = function () { n.select(); }; wall.appendChild(n); var c = $('button', 'background:#333;color:#eee;border:1px solid #555;padding:7px 14px;cursor:pointer;border-radius:4px;margin:4px', 'انسخ الرقم'); c.onclick = function () { n.select(); document.execCommand('copy'); c.textContent = 'اتنسخ ✔'; }; wall.appendChild(c); }
+    var b = $('button', 'background:#2d5fb8;color:#fff;border:0;padding:8px 14px;cursor:pointer;border-radius:4px;margin:4px', 'جرّب تاني'); b.onclick = function () { b.textContent = 'بتأكد...'; run(); }; wall.appendChild(b); wall.appendChild($('div', 'color:#888;font-size:11px;margin-top:18px', 'البانل ده بتفعيل، وصاحبه يقدر يقفله. القفل على البانل بس، ومشاريعك وفيديوهاتك مش بتتأثر. نسخة ' + VER)); document.body.appendChild(wall);
+  }
+  function start() { opened = true; (function nx() { var f = LOAD.shift(); if (!f) return offer(); var s = document.createElement('script'); s.src = f; s.onload = s.onerror = nx; document.body.appendChild(s); })(); }
+  function run() { return (id ? Promise.resolve(id) : device().then(function (x) { id = x; })).then(check).then(function (s) { show(s); if (s === 'on') { if (!opened) start(); else offer(); } return s; }).catch(function (e) { state = 'err ' + e.message; show('err'); return 'err'; }); }
+  // ---- updates
+  function newer(a, b) { a = a.split('.'); b = b.split('.'); for (var i = 0; i < 3; i++) { var d = (+a[i] || 0) - (+b[i] || 0); if (d) return d > 0; } return false; }
+  function offer() {
+    if (bar || !C || !C.ver || !newer(C.ver, VER)) return; bar = $('div', 'margin:0 0 8px;border:1px solid #6b5a2f;background:#2b2616;border-radius:5px;padding:8px;line-height:1.6'); bar.appendChild($('div', 'color:#ffd98a;font-weight:700', 'فيه نسخة جديدة من البانل (' + C.ver + ')')); if (C.note) bar.appendChild($('div', 'color:#ccc;font-size:12px;white-space:pre-line', C.note));
+    var b = $('button', 'width:100%;margin-top:6px;background:#8a6a1c;color:#fff;border:0;border-radius:4px;padding:8px;cursor:pointer;font-weight:700', '🔄 حدّث البانل'), s = $('div', 'font-size:12px;color:#bbb;margin-top:4px'); b.onclick = function () { update(s, b); }; bar.appendChild(b); bar.appendChild(s); document.body.insertBefore(bar, document.body.firstChild);
+  }
+  // everything is downloaded and checked first; the panel's files change only when all of it is right
+  function update(say, btn) {
+    if (busy) return Promise.resolve('busy'); busy = true; if (btn) btn.style.display = 'none'; function note(t) { if (say) say.textContent = t; } note('بنزّل التحديث...');
+    return get('rel/' + C.ver + '.json').then(open1).then(function (M) {
+      if (M.ver !== C.ver || !M.app[app]) throw Error('manifest'); var N = M.app[app], old = {}, r = fs.readFile(ROOT + '/files.json'); try { old = JSON.parse(r.data); } catch (e) {}
+      var L = Object.keys(N).filter(function (f) { return old[f] !== N[f]; }), G = [], k = 0; L.forEach(function (f) { if (/(^|\/)\.\.(\/|$)|^[\/\\]|:/.test(f)) throw Error('path'); });
+      function down() { if (k >= L.length) return Promise.resolve(); var f = L[k++]; note('بنزّل التحديث... ' + k + ' من ' + L.length); return get('f/' + N[f], 'bin').then(function (b) { var u = new Uint8Array(b); return sha(u).then(function (h) { if (h !== N[f]) throw Error('file ' + f); G.push([f, b64(u), h]); return down(); }); }); }
+      return down().then(function () {
+        note('بركّب التحديث...'); G.sort(function (a, b) { return (a[0].indexOf('META-INF') === 0) - (b[0].indexOf('META-INF') === 0); });
+        G.forEach(function (g) { var d = g[0].split('/'), p = ROOT; d.pop(); d.forEach(function (x) { p += '/' + x; fs.makedir(p); }); for (var i = 0; i < 3; i++) if (!fs.writeFile(ROOT + '/' + g[0], g[1], B64).err) return; throw Error('write'); });
+        var i = 0; return (function back() { if (i >= G.length) return Promise.resolve(); var g = G[i++], r = fs.readFile(ROOT + '/' + g[0], B64); if (r.err) throw Error('write'); return sha(u8(r.data)).then(function (h) { if (h !== g[2]) throw Error('write'); return back(); }); })();
+      }).then(function () { note('اتحدّث ✔ اقفل البرنامج وافتحه تاني عشان النسخة الجديدة تشتغل'); say && (say.style.color = '#9fe0b0'); return 'OK ' + L.length; });
+    }).catch(function (e) { busy = false; if (btn) btn.style.display = ''; note(e.message === 'write' ? 'مش قادر أكتب ملفات البانل. اقفل البرنامج وشغّل Install.bat تاني' : 'التحديث ما كملش، والبانل زي ما هو. اتأكد من النت وجرّب تاني'); return 'ERR ' + e.message; });
+  }
+  run(); setInterval(function () { if (id && state !== 'err') run(); }, 1800000);
+  return { get state() { return state; }, get id() { return id; }, get control() { return C; }, get opened() { return opened; }, ver: VER, run: run, device: device, update: function () { return update(bar && bar.lastChild, null); } };
+})();

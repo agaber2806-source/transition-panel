@@ -1,0 +1,127 @@
+// Template builder: reads a plan (template.json) and builds an editable sequence with the panel's own buttons.
+var TPLX = null, TPLNS = false, TPLIM = null;
+(function () {
+  var tx = texts, sn = snd, ld = load;
+  texts = function (x) { return TPLX ? TPLX : tx(x); };
+  snd = function (x) { return TPLNS ? { p: '', hit: 0, dur: 0, t: 'من غير صوت', alt: 1, none: 1 } : sn(x); };
+  load = function (d, cb) { return TPLIM ? loadPaths(TPLIM, cb) : ld(d, cb); };
+})();
+function loadPaths(L, cb) {
+  var o = [];
+  (function nx() {
+    if (o.length >= L.length) return cb('', o);
+    var p = L[o.length], r = window.cep.fs.readFile(p, window.cep.encoding.Base64);
+    if (r.err) return cb('ERR مش قادر أفتح الصورة: ' + p);
+    var im = new Image();
+    im.onerror = function () { cb('ERR مش قادر أفتح الصورة: ' + p); };
+    im.onload = function () {
+      var k = Math.min(1, 1920 / Math.max(im.width, im.height)), c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.width * k)); c.height = Math.max(1, Math.round(im.height * k));
+      var q = c.getContext('2d'); q.drawImage(im, 0, 0, c.width, c.height);
+      var a = q.getImageData(0, 0, c.width, c.height).data; for (var i = 3; i < a.length; i += 40) if (a[i] < 200) { c.alpha = true; break; }
+      o.push(c); nx();
+    };
+    im.src = 'data:image/' + (/\.png$/i.test(p) ? 'png' : 'jpeg') + ';base64,' + r.data;
+  })();
+}
+function E(s) { return new Promise(function (r) { ev(s, function (x) { r(String(x)); }); }); }
+function byName(n) { for (var i = 0; i < ALL.length; i++) if (ALL[i].n === n) return ALL[i]; return null; }
+function sa(x, on) { return on && x ? sargs(x) : '"",0,0'; }
+function runC(x, st, P) {
+  return new Promise(function (res) {
+    var D = st.D || x.D;
+    ev('TSFX.info()', function (r) {
+      if (r.indexOf('OK') !== 0) return res(r);
+      var inf = r.split('|'); inf[5] = P.layers;
+      ev('TSFX.canPlace(' + D + ',' + sargs(x) + ',' + (x.at || 0) + ')', function (q) {
+        if (q !== 'OK') return res(q);
+        ev('TSFX.pos()', function (p) {
+          render(x, inf, D, function (e, f, L, sc) {
+            if (e !== 'OK') return res(e);
+            function pl() { ev('TSFX.place(' + J(f) + ',' + L + ',' + sc + ',' + J(p) + ',' + sargs(x) + ',' + (x.at || 0) + ')', function (z) { res(z === 'OK' ? 'OK ' + x.n : z); }); }
+            if (x.f) cfx(x, p, false, function (z) { z.indexOf('OK') === 0 ? pl() : res(z); }); else pl();
+          });
+        });
+      });
+    });
+  });
+}
+var TLOG = [];
+function tlog(t, P) { TLOG.push(t); say(t, t.indexOf('ERR') >= 0); if (P) window.cep.fs.writeFile(P.dir + '/project/build_log.txt', '﻿' + TLOG.join('\r\n')); }
+// Runs in Premiere: places a Premiere title template (.mogrt, text stays editable) and trims it. Frames.
+function addTitle(p, v, s, d) {
+  try {
+    var q = app.project.activeSequence, tb = Number(q.timebase), it = q.importMGT(p, String(s * tb), v, 0); if (!it) return 'ERR title not placed';
+    var tr = q.videoTracks[v], c = null; for (var i = 0; i < tr.clips.numItems; i++) if (Math.abs(Number(tr.clips[i].start.ticks) - s * tb) < tb / 2) c = tr.clips[i];
+    if (!c) return 'ERR title not found'; var e = new Time(); e.ticks = String((s + d) * tb); c.end = e; return 'OK';
+  } catch (x) { return 'ERR ' + x; }
+}
+async function buildPlan(path) {
+  var rd = window.cep.fs.readFile(path); if (rd.err) return 'ERR مش قادر أقرا ' + path;
+  var P = JSON.parse(rd.data.replace(/^﻿/, '')), errs = 0, r, i;
+  TLOG = []; window.cep.fs.makedir(P.layers);
+  function chk(r, what) { if (String(r).indexOf('OK') !== 0) { errs++; tlog('ERR ' + what + ': ' + r, P); return false; } return true; }
+  tlog('بيبني ' + P.name + ' ...', P);
+  await E('TSFX.tplMode(1)');
+  try {
+    if (!chk(await E('TSFX.tplImport(' + J(P.media) + ',' + J(P.bin) + ')'), 'import')) return 'ERR import';
+    r = P.append ? await E('(function(){var s=app.project.activeSequence;return s&&s.name===' + J(P.name) + '?"OK append":"ERR active sequence is not "+' + J(P.name) + '})()') : await E('TSFX.tplSeq(' + J(P.name) + ',' + J((root + '/tpl_' + (P.vertical ? '1920v' : '1080p') + '.sqpreset').replace(/\//g, '\\')) + ')');
+    if (!chk(r, 'sequence')) return 'ERR sequence';
+    tlog('Sequence: ' + r, P);
+    for (i = 0; i < P.clips.length; i++) { var c = P.clips[i]; chk(await E('TSFX.tplClip(' + [J(c.p), c.v, c.s, c.d, c.i || 0, c.still ? 1 : 0, c.sc, c.x, c.y, c.op || 100].join(',') + ')'), 'clip ' + c.p); }
+    for (i = 0; i < (P.titles || []).length; i++) { var tt = P.titles[i]; chk(await E('TSFX.run ? (' + addTitle + ')(' + [J(tt.p), tt.v, tt.s, tt.d].join(',') + ') : "ERR"'), 'title ' + tt.p); }
+    for (i = 0; i < P.fx.length; i++) {
+      var q = P.fx[i], b = q.n ? byName(q.n) : null, cf = q.cf || (b && CF[b.f]);
+      if (!cf) { chk('ERR unknown', 'fx ' + (q.n || '?')); continue; }
+      chk(await E('TSFX.tplFx(' + J(cf) + ',' + J(q.n || 'fx') + ',' + sa(b, q.snd !== 0) + ',' + ((b && b.at) || 0) + ',' + (q.v || 0) + ',' + q.f + ')'), 'fx ' + (q.n || '') + ' @' + q.f);
+    }
+    for (i = 0; i < P.steps.length; i++) {
+      var st = P.steps[i], x = byName(st.n);
+      if (!x) { chk('ERR unknown button', st.n); continue; }
+      tlog((i + 1) + '/' + P.steps.length + ' ' + st.n, P);
+      await E('TSFX.tplSeek(' + st.f + ')');
+      TPLX = st.X || null; TPLIM = st.img || null; TPLNS = st.snd === 0;
+      try {
+        if (x.k === 'c') r = await runC(x, st, P);
+        else if (x.k === 'o' || x.k === 'b') r = await new Promise(function (res) { run(x, res); });
+        else if (x.k === 'f') r = await E('TSFX.tplFx(' + J(CF[x.f]) + ',' + J(x.n) + ',' + sa(x, st.snd !== 0) + ',' + (x.at || 0) + ',' + (st.v || 0) + ',' + st.f + ')');
+        else r = 'ERR kind ' + x.k;
+      } finally { TPLX = null; TPLIM = null; TPLNS = false; }
+      chk(r, st.n + ' @' + st.f);
+    }
+    for (i = 0; i < (P.markers || []).length; i++) { var m = P.markers[i]; await E('TSFX.tplMark(' + m.f + ',' + J(m.n) + ',' + J(m.c || '') + ')'); }
+    await E('TSFX.tplSeek(0)');
+    tlog('Clips: ' + (await E('TSFX.tplCount()')), P);
+  } finally { await E('TSFX.tplMode(0)'); }
+  tlog((errs ? 'خلص بـ ' + errs + ' غلطة: ' : 'خلص: ') + P.name, P);
+  return errs ? 'ERR ' + errs : 'OK';
+}
+async function buildOne() {
+  if (busy) return; var pp = String(await E('app.project.path')).replace(/\\/g, '/'), auto = pp.replace(/[^\/]*$/, '') + 'template.json', f = null;
+  if (/\/project\/[^\/]+\.prproj$/i.test(pp) && !window.cep.fs.stat(auto).err) f = auto;
+  else { var d = window.cep.fs.showOpenDialogEx(false, false, 'اختار template.json', '', ['json']); if (!d.data || !d.data.length) return; f = d.data[0].replace(/\\/g, '/'); }
+  busy = true;
+  try { var r = await buildPlan(f); say(r === 'OK' ? 'تم بناء الفيديو' : 'خلص مع أخطاء، شوف build_log.txt', r !== 'OK'); } catch (e) { say('ERR ' + e.message, 1); } finally { busy = false; }
+}
+// Builds every <folder>/project/template.json under the chosen folder into its own project (skips folders already built).
+async function buildAll() {
+  if (busy) return; var d = window.cep.fs.showOpenDialogEx(false, true, 'اختار الفولدر اللي فيه فولدرات الفيديوهات', '');
+  if (!d.data || !d.data.length) return; busy = true;
+  var R = d.data[0].replace(/\\/g, '/'), L = window.cep.fs.readdir(R).data.sort(), done = [], bad = [];
+  try {
+    for (var i = 0; i < L.length; i++) {
+      var tp = R + '/' + L[i] + '/project/template.json'; if (window.cep.fs.stat(tp).err) continue;
+      var P = JSON.parse(window.cep.fs.readFile(tp).data.replace(/^﻿/, '')), pp = R + '/' + L[i] + '/project/' + P.name + '.prproj';
+      if (!window.cep.fs.stat(pp).err) continue;
+      var n = await E('TSFX.tplNewProj(' + J(pp) + ')'); if (n !== 'OK') { bad.push(L[i] + ': ' + n); continue; }
+      var r = await buildPlan(tp); await E('TSFX.tplSave()');
+      (r === 'OK' ? done : bad).push(L[i]);
+      if (i < L.length - 1) await E('TSFX.tplClose()');
+    }
+  } catch (e) { bad.push('ERR ' + e.message); } finally { busy = false; }
+  say('اتبنى ' + done.length + (bad.length ? '، فيه مشاكل في: ' + bad.join(' / ') : ''), bad.length > 0);
+}
+(function () {
+  var b = document.createElement('div'); b.className = 'r';
+  [['🎬 بناء فيديو من خطة', buildOne], ['🎬 بناء كل الفولدرات', buildAll]].forEach(function (q) { var k = document.createElement('button'); k.textContent = q[0]; k.style.flex = '1'; k.onclick = q[1]; b.appendChild(k); });
+  el('q').parentNode.insertBefore(b, el('q'));
+})();

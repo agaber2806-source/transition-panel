@@ -1,0 +1,156 @@
+// speech recogniser output -> words -> captions. No panel code here, so it can be tested alone.
+var CAPC = (function () {
+  var FIX = { 'بالزبط': 'بالظبط', 'المكافئات': 'المكافآت', 'مكافئات': 'مكافآت', 'علشان': 'عشان' };
+  var HANG = {}; 'في فى على من عن إن ان أن إلى الى مع أو او ولا مش ما يا ال الـ كل أي اي هل لو لما بس اللي عشان لكن ولكن بدون بين هو هي دي ده يعني أول آخر لازم ممكن محتاج'.split(' ').forEach(function (w) { HANG[w] = 1; });
+  var OPEN = {}; 'لكن ولكن بس لما لو عشان إن ان إني اني إنك انك إنه انه في فى من على ولا مش هل يعني أو او أول آخر هو هي بشكل بدل وبدون بدون قبل بعد مع ال اللي آه خليني بالنسبة'.split(' ').forEach(function (w) { OPEN[w] = 1; });
+  function opens(w) { return OPEN[w] || (/^و/.test(w) && w.length > 3 && !/^(وقت|واحد|وظيف|وظائف|واضح)/.test(w)); }
+  var JUNK = /(نانسي قنقر|اشترك(وا)? في القناة|ترجمة\s|لا تنسوا الاشتراك|subtitles by|amara\.org|شكرا على المشاهدة|شكراً على المشاهدة)/i;
+  function bare(w) { return w.replace(/^[«"'(\[]+|[.,،؛:!?؟…»"')\]]+$/g, ''); }
+  function put(w, D) { var b = bare(w); if (!b) return w; var r = Object.prototype.hasOwnProperty.call(D, b) ? D[b] : Object.prototype.hasOwnProperty.call(FIX, b) ? FIX[b] : null; return r === null ? w : w.replace(b, function () { return r; }); }
+  // J: the json of whisper-cli with one word per piece. Times come out in seconds.
+  function words(J, D) {
+    var o = []; D = D || {}; (J.transcription || []).forEach(function (s) {
+      var t = String(s.text || '').replace(/\ufffd/g, ''), a = s.offsets.from / 1000, b = s.offsets.to / 1000, z = o[o.length - 1]; if (!t.trim()) return;
+      if (/^\s*[.,،؛:!?؟…]+\s*$/.test(t)) { if (z) { z.t += t.trim(); } return; }
+      if (z && !/^\s/.test(t) && !s.head) { z.t += t.trim(); z.b = b; return; }
+      o.push({ t: t.trim().replace(/ـ(?=[A-Za-z]|$)/g, ''), a: a, b: Math.max(b, a + .05) });
+    });
+    // "ال HR" is one thing to read, never two captions
+    var R = []; o.forEach(function (w) { var z = R[R.length - 1]; if (z && /^[وفبلك]?(ال|لل)$/.test(z.t) && /^[A-Za-z]/.test(w.t)) { z.t += ' ' + w.t; z.b = w.b; } else R.push(w); });
+    R.forEach(function (w) { w.t = put(w.t, D); }); return R;
+  }
+  // phrases end at a pause or a full stop; inside a phrase the cheapest way to split wins
+  // B: where clips meet, [seconds, 1 when another file starts there]. Another file always starts a new caption, a cut in the same file is only a good place for one.
+  function group(W, n, gap, B) {
+    var L = [], ph = [], out = []; gap = gap || .32; W.forEach(function (w) { w.x = 0; }); (B || []).forEach(function (b) { var k = -1, d = .6; W.forEach(function (w, i) { var e = Math.abs(w.a - b[0]); if (i && e < d) { d = e; k = i; } }); if (b[1]) W.forEach(function (w, i) { if (i && w.a < b[0] && w.b > b[0] + .25) { k = i; w.a = b[0]; W[i - 1].b = Math.min(W[i - 1].b, b[0]); } }); if (k > 0) W[k].x = b[1] ? 2 : W[k].x || 1; }); W.forEach(function (w, i) { ph.push(w); var q = W[i + 1]; if (!q || q.x === 2 || q.a - w.b > gap || /[.!?؟…]$/.test(w.t)) { L.push(ph); ph = []; } });
+    L = L.filter(function (p) { return !JUNK.test(p.map(function (w) { return w.t; }).join(' ')); });
+    L.forEach(function (p) {
+      var N = p.length, best = [0], from = [0], i, k, best2; for (i = 1; i <= N; i++) { best[i] = 1e9; for (k = Math.max(0, i - n); k < i; k++) { var c = p.slice(k, i), ch = c.reduce(function (s, w) { return s + w.t.length + 1; }, 0), d = c[c.length - 1].b - c[0].a, v = best[k] + 2 + Math.pow(Math.max(0, n - 1 - c.length), 2) * .7; if (i < N && HANG[bare(p[i - 1].t)]) v += 3; if (i < N && /[،,]$/.test(p[i - 1].t)) v -= 2; if (i < N && p[i].x) v -= 2.5; if (i < N && opens(bare(p[i].t))) v -= 2; if (ch > 34) v += (ch - 34) * .4; if (d < .45) v += 4; if (d > 3) v += (d - 3) * 2; if (i < N) v -= Math.min(1.5, Math.max(0, p[i].a - p[i - 1].b) * 8); if (v < best[i]) { best[i] = v; from[i] = k; } } }
+      var cut = []; for (i = N; i > 0; i = from[i]) cut.unshift([from[i], i]); cut.forEach(function (c) { var q = p.slice(c[0], c[1]); out.push({ t: q.map(function (w) { return w.t; }).join(' '), a: q[0].a, b: q[q.length - 1].b, w: q.map(function (w) { return [w.a, w.b]; }) }); });
+    }); return hold(out);
+  }
+  // a caption stays until the next one, or a little after the last word when a pause follows
+  function hold(L) { L.forEach(function (c, i) { var q = L[i + 1], e = (c.w ? c.w[c.w.length - 1][1] : c.b); c.a = Math.max(0, c.a); c.b = q ? (q.a - e < .7 ? q.a : e + .3) : e + .3; if (c.b < c.a + .2) c.b = q ? Math.max(c.a + .05, Math.min(q.a, c.a + .2)) : c.a + .2; }); return L; }
+  // pieces the glass captions can take: at most max seconds, cut where the longest pause is
+  function parts(L, max) {
+    var P = [], i = 0; while (i < L.length) { var j = i; while (j + 1 < L.length && L[j + 1].b - L[i].a <= max) j++; if (j + 1 < L.length) { var g = -1, at = j; for (var k = j; k > i && L[k].b - L[i].a > max * .6; k--) { var d = L[k + 1].a - L[k].b; if (d > g + .05) { g = d; at = k; } } j = at; } P.push([i, j + 1]); i = j + 1; } return P;
+  }
+  // places with a voice and no words. S: 16-bit sound, t0: its place on the timeline
+  function holes(L, S, sr, t0, end) {
+    var o = [], all = [], n = Math.round(sr / 50); for (var i = 0; i + n <= S.length; i += n) { var e = 0; for (var k = i; k < i + n; k++) e += S[k] * S[k]; all.push(Math.sqrt(e / n)); } var q = all.slice().sort(function (a, b) { return a - b; }), loud = q[Math.floor(q.length * .7)] || 1, line = Math.max(loud * .3, 60);
+    for (i = 0; i <= L.length; i++) { var a = i ? L[i - 1].b : t0, b = i < L.length ? L[i].a : t0 + end; if (b - a < .9) continue; var z = all.slice(Math.round((a - t0) * 50), Math.round((b - t0) * 50)), m = z.filter(function (v) { return v > line; }).length; if (m / 50 > .6 && m > z.length * .3) o.push({ i: i, a: a, b: b }); } return o;
+  }
+  function p2(n, k) { n = String(n); while (n.length < k) n = '0' + n; return n; }
+  function tc(s) { var m = Math.max(0, Math.round(s * 1000)); return p2(Math.floor(m / 3600000), 2) + ':' + p2(Math.floor(m / 60000) % 60, 2) + ':' + p2(Math.floor(m / 1000) % 60, 2) + ',' + p2(m % 1000, 3); }
+  function srt(L, off) { return L.map(function (c, i) { return (i + 1) + '\n' + tc(c.a - (off || 0)) + ' --> ' + tc(c.b - (off || 0)) + '\n' + c.t; }).join('\n\n') + '\n'; }
+  // one word changed for one word: what to remember
+  function learn(old, now) { var a = old.split(/\s+/).map(bare).filter(Boolean), b = now.split(/\s+/).map(bare).filter(Boolean), o = []; if (a.length !== b.length) return []; a.forEach(function (w, i) { if (w !== b[i]) o.push([w, b[i]]); }); return o.length <= 2 ? o : []; }
+  return { words: words, group: group, hold: hold, parts: parts, srt: srt, learn: learn, holes: holes, put: put };
+})();
+
+// ---- section "captions written from the voice": whisper.cpp on this computer, nothing leaves it
+var CAPU = (function () {
+  var $ = CUTK.$, BT = CUTK.BT, TK = 254016000000, IN = 'background:#333;color:#eee;border:1px solid #555;padding:6px;border-radius:3px;font:13px "Segoe UI",Tahoma;box-sizing:border-box;', bd, say, D = null, wait = false, snd = null, sndT = 0, nd, go1, list, bar, stopAll = false;
+  var P = Object.assign({ n: 4 }, CUTK.get('cap_set', {})), DIC = CUTK.get('cap_dic', {});
+  // no hint to the model, measured on 4 real Egyptian videos: a sentence in Egyptian 83.7% -> 81.6%, a list of the hard words 88% -> 79% on the video with English terms. The remembered words do that job.
+  function note(t, e) { say.textContent = t; say.style.color = e ? '#ff9a9a' : '#9fe0b0'; }
+  function keep() { localStorage.cap_set = J(P); }
+  function hush() { clearTimeout(sndT); if (snd) snd.pause(); }
+  function mmss(s) { var m = Math.floor(s / 60), q = Math.floor(s - m * 60); return m + ':' + (q < 10 ? '0' : '') + q; }
+  function has(p) { return !window.cep.fs.stat(p).err; }
+  // the recogniser: next to the panel, or in D:\IT\whisper
+  function home() { var c = []; try { c.push(decodeURIComponent(location.pathname).replace(/^\/([A-Za-z]:)/, '$1').replace(/\/[^\/]*$/, '') + '/whisper'); } catch (e) {} c.push('D:/IT/whisper', 'C:/ProgramData/TransitionSFX/whisper', 'C:/whisper'); for (var i = 0; i < c.length; i++) { var x = c[i] + '/bin/Release/whisper-cli.exe', m = c[i] + '/models/ggml-large-v3-q5_0.bin', v = c[i] + '/models/ggml-silero-v6.2.0.bin'; if (has(x) && has(m)) return { x: x, m: m, v: has(v) ? v : '' }; } return null; }
+  function proc(x, a, max, cb, tick) { var p = window.cep.process.createProcess.apply(window.cep.process, [x].concat(a)); if (p.err) return cb(1); function none() {} function eat() { try { window.cep.process.stdout(p.data, none); window.cep.process.stderr(p.data, none); } catch (e) {} } /* unread text fills the pipe and the program stops, and one call reads only once */ eat(); var t = Date.now(), iv = setInterval(function () { eat(); var r = window.cep.process.isRunning(p.data), late = Date.now() - t > max; if (r.data && !late) { if (tick) tick((Date.now() - t) / 1000); return; } if (r.data && late) window.cep.process.terminate(p.data); clearInterval(iv); cb(r.data ? 2 : 0); }, 120); }
+  function bytes(p) { var r = window.cep.fs.readFile(p, window.cep.encoding.Base64); if (r.err || !r.data) return null; var s = atob(String(r.data).replace(/\s/g, '')), u = new Uint8Array(s.length); for (var i = 0; i < u.length; i++) u[i] = s.charCodeAt(i); return u; }
+  function sig(t) { return J(t.C.map(function (c) { return [c.a, c.b, c.i, c.off]; })); } // the zoom section asks whether the words still fit the timeline
+  // ---- listening
+  function start() {
+    if (wait || busy) return; hush(); var W = home(); if (!W) return note('برنامج تحويل الكلام مش موجود على الجهاز ده. شغّل Install.bat من فولدر Panel_Installer', 1); if (D && D.hand && !D.sure) { D.sure = 1; return note('عندك كلام متراجع. لو كتبت من جديد تصليحاتك هتروح. دوس تاني لو متأكد', 1); }
+    wait = true; note('بقرا التايم لاين...'); function bad(t) { wait = false; note(t, 1); }
+    CUTK.host('SILH.look()', function (r) {
+      if (r.indexOf('OK|') !== 0) return bad(CUTK.err(r)); var o = SILU.parse(r), A = o.T.filter(function (t) { return t.id[0] === 'a' && t.C.length; }); if (!A.length) return bad('مفيش صوت على التايم لاين');
+      var t = A.filter(function (t) { return t.C.some(function (c) { return c.sel; }); })[0] || A.filter(function (t) { return !t.mute && !SILU.loose(t); })[0] || A[0];
+      ev('TSFX.info()', function (i) { var I = i.split('|'); if (!I[4]) return bad('برنامج ffmpeg مش موجود على الجهاز'); mix(o, t, I, W, bad); });
+    });
+  }
+  // every clip of the track at its own place, 16 kHz mono, 30 clips at a time
+  function mix(o, t, I, W, bad) {
+    var dir = has('D:/IT/claude_temp') ? 'D:/IT/claude_temp/tsfx_track' : I[6], id = dir + '/cap_' + Date.now(), miss = 0, C = t.C.filter(function (c) { if (c.off) return false; if (!c.p || c.rv || !/\.[a-z0-9]{2,5}$/i.test(c.p)) { miss++; return false; } return true; }), F = [], k = 0; window.cep.fs.makedir(dir);
+    if (!C.length) return bad('الكليبات دي مش ملفات صوت أو فيديو مباشرة (Nested أو معكوسة). حط الصوت الأصلي على التايم لاين'); var t0 = C[0].a / TK, end = (C[C.length - 1].b / TK) - t0, wav = id + '.wav';
+    function wipe() { F.concat([wav, id + '.json']).forEach(function (f) { window.cep.fs.deleteFile(f); }); }
+    (function next() {
+      if (k >= C.length) return join(); note('بجمع الصوت... ' + Math.round(k / C.length * 100) + '%'); var q = C.slice(k, k + 30), f = id + '_' + F.length + '.wav', a = ['-v', 'error', '-y'], g = ''; k += 30; F.push(f);
+      q.forEach(function (c, i) { a.push('-ss', (c.i / TK * c.sp).toFixed(4), '-t', ((c.b - c.a) / TK * c.sp).toFixed(4), '-i', c.p); var s = c.sp, z = ''; while (s > 2) { z += ',atempo=2'; s /= 2; } while (s < .5) { z += ',atempo=0.5'; s *= 2; } if (Math.abs(s - 1) > .001) z += ',atempo=' + s.toFixed(5); g += '[' + i + ':a:0]aresample=16000,aformat=channel_layouts=mono' + z + ',adelay=' + Math.round(((c.a / TK) - t0) * 16000) + 'S[x' + i + '];'; });
+      q.forEach(function (c, i) { g += '[x' + i + ']'; }); g += 'amix=inputs=' + q.length + ':normalize=0:dropout_transition=0[o]'; proc(I[4], a.concat(['-filter_complex', g, '-map', '[o]', '-ac', '1', '-ar', '16000', f]), 300000, function () { if (!has(f)) { wipe(); return bad('مش قادر أقرا الصوت من الكليبات'); } next(); });
+    })();
+    function join() { var a = ['-v', 'error', '-y'], g = ''; F.forEach(function (f, i) { a.push('-i', f); g += '[' + i + ':a]'; }); g += 'amix=inputs=' + F.length + ':normalize=0:dropout_transition=0,highpass=f=70,loudnorm=I=-18:TP=-2,aresample=16000[o]'; proc(I[4], a.concat(['-filter_complex', g, '-map', '[o]', '-ac', '1', '-ar', '16000', wav]), 300000, function () { F.forEach(function (f) { window.cep.fs.deleteFile(f); }); if (!has(wav)) { wipe(); return bad('مش قادر أجمع الصوت'); } hear(); }); }
+    function hear() {
+      var a = ['-m', W.m, '-l', 'ar', '-ml', '1', '-sow', '-oj', '-np', '-f', wav, '-of', id], guess = 7 + end * .2; if (W.v) a.push('--vad', '-vm', W.v); note('بكتب الكلام...');
+      proc(W.x, a, 120000 + end * 25000, function (e) {
+        var u = bytes(id + '.json'), s = null, au = bytes(wav); wipe(); if (e === 2) return bad('الكتابة طوّلت أكتر من اللازم فوقفتها. جرب تاني'); try { s = JSON.parse(new TextDecoder('utf-8').decode(u)); } catch (x) {} if (!s) return bad('برنامج تحويل الكلام ما طلعش نتيجة. جرب تاني');
+        var w = CAPC.words(s, DIC); w.forEach(function (x) { x.a += t0; x.b += t0; }); var B = C.slice(1).map(function (c, i) { return [c.a / TK, c.p !== C[i].p || c.a - C[i].b > .3 * TK ? 1 : 0]; }), L = CAPC.group(w, P.n, 0, B); wait = false; if (!L.length) return note('ما سمعتش كلام على التراك ده. اختار كليب الكلام ودوس تاني', 1);
+        D = { sid: o.sid, tb: o.tb, L: L, w: w, B: B, t0: t0, end: end, au: au, name: o.name, hand: 0, done: 0, track: t.id, sig: sig(t) }; save(); build(); note('تم ✔ ' + L.length + ' كابشن' + (lost().length ? '، وفيه ' + lost().length + ' مكان محتاج تسمعه (⚠️)' : '') + '. راجع الكلام وصلّح أي كلمة، وبعدها دوس "كابشن زجاجي"' + (miss ? '. فيه ' + miss + ' كليب مش قادر أسمعه' : ''));
+      }, function (s) { note('بكتب الكلام... ' + Math.min(97, Math.round(s / guess * 100)) + '%'); });
+    }
+  }
+  function save() { if (!D) return; var o = CUTK.get('cap_jobs', {}); o[D.sid] = { d: Date.now(), L: D.L, tb: D.tb, t0: D.t0, end: D.end, name: D.name, hand: D.hand, done: D.done, track: D.track, sig: D.sig }; Object.keys(o).sort(function (a, b) { return o[b].d - o[a].d; }).slice(12).forEach(function (k) { delete o[k]; }); localStorage.cap_jobs = J(o); }
+  function back() { if (wait || busy) return; CUTK.host('SILH.look()', function (r) { if (r.indexOf('OK|') !== 0) return note(CUTK.err(r), 1); var o = SILU.parse(r), j = CUTK.get('cap_jobs', {})[o.sid]; if (!j) return note('مفيش كابشن محفوظ للـ Sequence دي', 1); D = Object.assign({ sid: o.sid }, j); build(); note('رجعتلك ' + D.L.length + ' كابشن من آخر مرة'); }); }
+  // ---- reviewing
+  function head(s) { CUTK.host('SILH.head(' + J(D.sid) + ',' + J(String(Math.round(s * TK / D.tb) * D.tb)) + ')', function (r) { if (r !== 'OK') note(CUTK.err(r), 1); }); }
+  function hearRow(c) {
+    if (!D.au) return head(c.a); if (!D.url) D.url = URL.createObjectURL(new Blob([D.au], { type: 'audio/wav' })); if (!snd || snd.k !== D.url) { snd = new Audio(D.url); snd.k = D.url; } hush(); var a = Math.max(0, c.a - D.t0 - .08), b = c.b - D.t0 + .05; function p() { snd.currentTime = a; snd.play(); sndT = setTimeout(hush, (b - a) * 1000); } if (snd.readyState > 0) p(); else snd.onloadedmetadata = p;
+  }
+  function hand() { D.hand = 1; D.done = 0; save(); foot(); }
+  function rows() {
+    list.innerHTML = ''; var H = lost(); function miss(i) { H.forEach(function (h) { if (h.i !== i) return; var m = $('div', 'font-size:11px;color:#ffc46b;cursor:pointer;padding:4px 40px 6px 0;line-height:1.5', '⚠️ ' + mmss(h.a) + ' فيه صوت من غير كتابة. دوس تسمعه وتكتبه'); m.className = 'hole'; m.onclick = function () { if (wait) return; var c = { t: '...', a: h.a, b: h.b, w: null }; D.L.splice(i, 0, c); redo(); hearRow(c); var e = list.querySelectorAll('input')[i]; e.focus(); e.select(); }; list.appendChild(m); }); } D.L.forEach(function (c, i) { miss(i);
+      var r = $('div', 'margin-bottom:5px'), q = $('div', 'display:flex;align-items:center'), b = $('button', BT + 'padding:5px 0;width:37px;flex:none;font-size:11px;direction:ltr', '▶' + mmss(c.a)), e = $('input', IN + 'flex:1;min-width:0;margin:0 3px;padding:6px 4px;font-size:12px;direction:rtl'), old = c.t; b.title = 'اسمع الكابشن ده، والـ Playhead يروح له'; b.onclick = function () { hearRow(c); head(c.a); }; e.value = c.t;
+      function sm(t, h, f, off) { var x = $('button', BT + 'padding:5px 0;width:21px;flex:none;margin-right:2px;font-size:11px' + (off ? ';opacity:.3' : ''), t); x.title = h; x.onmousedown = function (v) { v.preventDefault(); }; x.onclick = function () { if (!wait && !off) f(); }; q.appendChild(x); }
+      e.onchange = function () { if (wait) { e.value = c.t; return; } var v = e.value.trim().replace(/\s+/g, ' '); if (!v) { e.value = c.t; return; } if (v === c.t) return; old = c.t; c.t = v; hand(); var z = CAPC.learn(old, v); if (r.lastChild !== q) r.removeChild(r.lastChild); if (z.length) { var m = $('div', 'font-size:11px;color:#9cf;cursor:pointer;padding:3px 50px 0 0', '＋ افتكر دايما: ' + z.map(function (p) { return p[0] + ' ← ' + p[1]; }).join('، ')); m.onclick = function () { if (wait) return; z.forEach(function (p) { DIC[p[0]] = p[1]; }); localStorage.cap_dic = J(DIC); var n = 0, k; D.L.forEach(function (d) { var x = d.t.split(' ').map(function (w) { return CAPC.put(w, DIC); }).join(' '); if (x !== d.t) { d.t = x; n++; } }); hand(); k = list.scrollTop; rows(); list.scrollTop = k; dic(); note('حفظتها ✔ هتتصلّح لوحدها المرات الجاية' + (n ? '، وصلّحتها في ' + n + ' كابشن تاني هنا' : '')); }; r.appendChild(m); } };
+      e.onkeydown = function (v) { if (v.key === 'Enter') { e.blur(); var y = list.querySelectorAll('input')[i + 1]; if (y) y.focus(); } };
+      q.appendChild(b); q.appendChild(e);
+      sm('✂', 'اقسمه عند مكان المؤشر', function () { var p = e.selectionStart, v = e.value, a = v.slice(0, p).trim(), z = v.slice(p).trim(); if (!a || !z) return note('حط المؤشر بين كلمتين جوه الكابشن الأول', 1); var n = a.split(/\s+/).length, all = n + z.split(/\s+/).length, w = c.w && c.w.length === all ? c.w : null, at = w ? w[n][0] : c.a + (c.b - c.a) * a.length / (a.length + z.length), d = { t: z, a: at, b: c.b, w: w ? w.slice(n) : null }; c.t = a; c.b = at; c.w = w ? w.slice(0, n) : null; D.L.splice(i + 1, 0, d); redo(); });
+      sm('⤵', 'ادمجه مع اللي بعده', function () { var d = D.L[i + 1]; c.t += ' ' + d.t; c.b = d.b; c.w = c.w && d.w ? c.w.concat(d.w) : null; D.L.splice(i + 1, 1); redo(); }, i === D.L.length - 1); sm('✕', 'امسحه', function () { D.L.splice(i, 1); redo(); }, D.L.length < 2);
+      r.appendChild(q); list.appendChild(r);
+    }); miss(D.L.length);
+  }
+  function lost() { if (!D.au) return []; if (!D.pcm) D.pcm = new Int16Array(D.au.buffer, 44, (D.au.length - 44) >> 1); return CAPC.holes(D.L, D.pcm, 16000, D.t0, D.end); }
+  function redo() { var k = list.scrollTop; hand(); rows(); list.scrollTop = k; }
+  function parts() { return CAPC.parts(D.L, 55); }
+  function dic() { var k = Object.keys(DIC); D.dl.textContent = k.length ? '📖 كلمات حافظها: ' + k.length + ' (دوس تمسح)' : ''; }
+  function build() {
+    bd.innerHTML = ''; D.sure = 0; list = $('div', 'max-height:330px;overflow-y:auto;margin:6px 0;padding-left:3px'); bd.appendChild(list); rows(); bd.appendChild($('div', 'font-size:11px;color:#999;line-height:1.6;margin-bottom:6px', '▶ اسمع · ✂ اقسم عند المؤشر · ⤵ ادمج مع اللي بعده · ✕ امسح'));
+    D.dl = $('div', 'font-size:11px;color:#9cf;cursor:pointer;margin-bottom:6px'); var sure = 0; D.dl.onclick = function () { if (!sure) { sure = 1; D.dl.textContent = 'متأكد؟ دوس تاني تمسح: ' + Object.keys(DIC).map(function (k) { return k + ' ← ' + DIC[k]; }).join('، '); return; } DIC = {}; localStorage.cap_dic = '{}'; sure = 0; dic(); }; bd.appendChild(D.dl); dic(); bar = $('div'); bd.appendChild(bar); foot();
+  }
+  function foot() {
+    if (!bar) return; bar.innerHTML = ''; var Q = parts(), n = D.done || 0, one = Q.length === 1; if (n < Q.length) { var g = $('button', BT + 'width:100%;background:#2f6b45;font-weight:700;padding:10px;margin-bottom:5px', one ? '🧊 حطه كابشن زجاجي' : n ? '🧊 كمّل الباقي بنفس الشكل (' + (Q.length - n) + ' جزء)' : '🧊 كابشن زجاجي: ابدأ بأول جزء من ' + Q.length); g.onclick = function () { if (n) rest(); else glass(0); }; bar.appendChild(g); }
+    if (n || one) { var a = $('button', BT + 'width:100%;margin-bottom:5px;font-size:12px', n ? '↺ ابدأ الكابشن الزجاجي من الأول' : ''); a.onclick = function () { if (wait || busy) return; D.done = 0; save(); foot(); }; if (n) bar.appendChild(a); }
+    var s = $('button', BT + 'width:100%', '💾 احفظه ملف SRT'); s.onclick = file; bar.appendChild(s);
+  }
+  // ---- handing over
+  function box() { return document.querySelector('textarea[placeholder*="SRT"]'); }
+  function fr(s) { return Math.floor(s * TK / D.tb + .01) * D.tb / TK; }
+  function send(k, cb) {
+    var q = parts()[k], L = D.L.slice(q[0], q[1]), at = fr(L[0].a), x = box(); if (!x) return cb('قسم الكابشن الزجاجي مش موجود');
+    CUTK.host('SILH.head(' + J(D.sid) + ',' + J(String(Math.round(at * TK / D.tb) * D.tb)) + ')', function (r) { if (r !== 'OK') return cb(CUTK.err(r)); x.value = CAPC.srt(L, at); GLU.start(); (function w(n) { setTimeout(function () { if (GLU.busy) return w(n + 1); cb(GLU.C && GLU.C.L.length === L.length && GLU.C.id ? '' : GLU.say); }, 200); })(0); });
+  }
+  function glass(k) {
+    if (wait || busy || GLU.busy) return; hush(); wait = true; note('بجهز المعاينة في قسم الكابشن الزجاجي...'); send(k, function (e) {
+      wait = false; if (e) return note(e, 1); var h = [].filter.call(document.querySelectorAll('div'), function (d) { return /^[◂▾] 🧊 كابشن زجاجي$/.test(d.textContent) && !d.children.length; })[0]; if (h && h.textContent[0] === '◂') h.click(); if (h) h.scrollIntoView(); D.done = k + 1; save(); foot();
+      note(parts().length > 1 ? 'أول جزء بقى في قسم "كابشن زجاجي". ظبّط شكله ونزّله من هناك، وبعدها ارجع هنا دوس "كمّل الباقي"' : 'الكلام بقى في قسم "كابشن زجاجي" بتوقيته. ظبّط شكله ونزّله من هناك');
+    });
+  }
+  function rest() {
+    if (wait || busy || GLU.busy) return; if (!GLU.C || !GLU.C.old) return note('نزّل أول جزء من قسم الكابشن الزجاجي الأول، عشان الباقي ياخد شكله', 1); hush(); wait = true; var N = parts().length;
+    (function next() {
+      var k = D.done; if (k >= N) { wait = false; foot(); return note('تم ✔ الكابشن كله نزل على التايم لاين (' + N + ' أجزاء)'); } note('بعمل الجزء ' + (k + 1) + ' من ' + N + '. ما تلمسش بريمير...'); foot();
+      send(k, function (e) { if (e) { wait = false; return note('الجزء ' + (k + 1) + ': ' + e, 1); } GLU.make(); (function w() { setTimeout(function () { if (GLU.busy) return w(); if (!GLU.C || !GLU.C.old) { wait = false; return note('الجزء ' + (k + 1) + ': ' + GLU.say, 1); } D.done = k + 1; save(); next(); }, 300); })(); });
+    })();
+  }
+  function file() { if (wait || busy) return; ev('TSFX.imgdir("Captions")', function (d) { if (d.indexOf('OK|') !== 0) return note(CUTK.err(d), 1); var p = d.slice(3) + '/' + String(D.name || 'Captions').replace(/[\\\/:*?"<>|]/g, '_') + '.srt', s = '\ufeff' + CAPC.srt(D.L); if (window.cep.fs.writeFile(p, s).err) return note('مش قادر أكتب الملف', 1); note('اتحفظ ✔ ' + p.replace(/\//g, '\\')); }); }
+  // ---- controls
+  var b = CUTK.section('openCAP', '📝 كابشن تلقائي من الكلام'), r = $('div', 'display:flex;align-items:center;margin-bottom:7px;font-size:12px;color:#bbb'); r.appendChild($('span', '', 'أقصى كلمات في الكابشن')); nd = $('input', IN + 'width:44px;margin:0 6px'); nd.value = P.n; r.appendChild(nd); b.appendChild(r);
+  nd.onchange = function () { P.n = Math.max(1, Math.min(10, parseInt(nd.value, 10) || 4)); nd.value = P.n; keep(); if (D && !wait) { if (D.hand || !D.w) return note('العدد الجديد هيشتغل مع الكتابة الجاية، عشان تصليحاتك ما تضيعش'); D.L = CAPC.group(D.w, P.n, 0, D.B); D.done = 0; save(); build(); } };
+  go1 = $('button', BT + 'width:100%;background:#2d5fb8;padding:10px', '🎤 اكتب الكلام اللي على التايم لاين'); go1.onclick = start; b.appendChild(go1); var bk = $('button', BT + 'width:100%;margin-top:5px;font-size:12px', '↩ رجّع آخر كابشن للـ Sequence دي'); bk.onclick = back; b.appendChild(bk);
+  say = $('div', 'font-size:12px;margin:7px 2px;line-height:1.6;color:#bbb;min-height:19px;overflow-wrap:break-word;word-break:break-word', 'اختار كليب الكلام ودوس الزرار الأزرق. كله بيحصل على جهازك، والصوت مش بيخرج بره.'); b.appendChild(say); bd = $('div'); b.appendChild(bd);
+  return { home: home, get D() { return D; }, get P() { return P; }, get busy() { return wait; }, get say() { return say.textContent; }, start: start, glass: glass, rest: rest, file: file, back: back, parts: parts, sig: sig };
+})();

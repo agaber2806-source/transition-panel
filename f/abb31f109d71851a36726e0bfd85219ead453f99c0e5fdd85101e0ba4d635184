@@ -1,0 +1,345 @@
+var cs = new CSInterface(), root = decodeURI(location.pathname).split('/').filter(function (z) { return z; }).slice(0, -1).join('/');
+var el = function (i) { return document.getElementById(i); }, au = new Audio(), busy = false, J = JSON.stringify;
+function say(t, e) { el('s').textContent = t; el('s').style.color = e ? '#f88' : '#8f8'; }
+function ev(x, cb) { cs.evalScript(x, cb); }
+function wav(s) { return root + '/media/SFX/' + s + '.wav'; }
+// Sound of each button: original, none, another library sound, or the user's own file.
+function skey(x) { return 'snd_' + x.g + '_' + x.n; }
+function sget(x) { try { return JSON.parse(localStorage[skey(x)] || 'null'); } catch (e) { return null; } }
+function sset(x, v) { if (v) localStorage[skey(x)] = J(v); else delete localStorage[skey(x)]; }
+function snd(x) {
+  var c = sget(x); if (c && c.m === 'none') return { p: '', hit: 0, dur: 0, t: 'من غير صوت', alt: 1, none: 1 };
+  if (c && c.m === 'own') return { p: c.p, hit: c.hit, dur: c.dur, t: c.n, alt: 1, own: 1 };
+  var k = c && c.m === 'lib' && SFX[c.s] ? c.s : x.s; return { p: wav(k), hit: SFX[k].hit, dur: SFX[k].dur, t: k, k: k, alt: k !== x.s };
+}
+function sargs(x) { var S = snd(x); return J(S.p) + ',' + S.hit + ',' + S.dur; }
+function play(x) { var S = snd(x); au.pause(); if (S.none) return say('التأثير ده متظبط من غير صوت'); au.src = encodeURI('file:///' + S.p).replace(/#/g, '%23'); au.play(); }
+// Copies the user's sound as a 48 kHz WAV (max 30 s). It stays there because timelines point at it.
+function keepSnd(x, f) {
+  if (!f || busy) return; busy = true; say('بيجهز الصوت...');
+  function fail(t) { busy = false; say(t, 1); }
+  var fr = new FileReader(); fr.onerror = function () { fail('مش قادر أقرا الملف ' + f.name); };
+  fr.onload = function () {
+    new OfflineAudioContext(2, 1, 48000).decodeAudioData(fr.result, function (b) {
+      var n = Math.min(b.length, 48000 * 30), l = b.getChannelData(0), r = b.getChannelData(b.numberOfChannels > 1 ? 1 : 0), i, pk = 0, hit = 0;
+      if (n < 480) return fail('الصوت قصير جدا');
+      for (i = 0; i < n; i++) pk = Math.max(pk, Math.abs(l[i]), Math.abs(r[i]));
+      for (i = 0; i < n; i++) if (Math.abs(l[i]) >= pk * .9 || Math.abs(r[i]) >= pk * .9) { hit = i / 48000; break; }
+      var v = new DataView(new ArrayBuffer(44 + n * 4)); function tx(o, t) { for (var q = 0; q < t.length; q++) v.setUint8(o + q, t.charCodeAt(q)); }
+      tx(0, 'RIFF'); v.setUint32(4, 36 + n * 4, true); tx(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 2, true); v.setUint32(24, 48000, true); v.setUint32(28, 192000, true); v.setUint16(32, 4, true); v.setUint16(34, 16, true); tx(36, 'data'); v.setUint32(40, n * 4, true);
+      for (i = 0; i < n; i++) { v.setInt16(44 + i * 4, Math.max(-1, Math.min(1, l[i])) * 32767, true); v.setInt16(46 + i * 4, Math.max(-1, Math.min(1, r[i])) * 32767, true); }
+      var fr2 = new FileReader(); fr2.onload = function () {
+        ev('TSFX.imgdir("Sounds")', function (d) {
+          if (d.indexOf('OK|') !== 0) return fail(String(d).replace('ERR ', ''));
+          var nm = f.name.replace(/[.][^.]*$/, '').replace(/[^\w\u0600-\u06FF -]/g, '_').slice(0, 50), p = d.slice(3) + '/' + nm + '_' + f.size.toString(36) + '.wav';
+          if (window.cep.fs.stat(p).err) { var w = window.cep.fs.writeFile(p, fr2.result.split(',')[1], window.cep.encoding.Base64); if (w.err) return fail('مش قادر أحفظ الصوت ' + w.err); }
+          sset(x, { m: 'own', p: p, n: f.name, hit: +hit.toFixed(3), dur: +(n / 48000).toFixed(3) }); busy = false; draw(); play(x);
+          say('صوت ' + x.n + ': ' + f.name + (b.length > n ? ' (أول 30 ثانية بس)' : ''));
+        });
+      };
+      fr2.readAsDataURL(new Blob([v.buffer]));
+    }, function () { fail('الصوت ده مش مدعوم: ' + f.name + ' - استخدم WAV أو MP3'); });
+  };
+  fr.readAsArrayBuffer(f);
+}
+function chooseSnd(x) {
+  var i = el('fs') || document.body.appendChild(document.createElement('input')); i.id = 'fs'; i.type = 'file'; i.accept = '.wav,.mp3,.m4a,.aac,.ogg,.flac'; i.style.display = 'none'; i.value = '';
+  i.onchange = function () { keepSnd(x, i.files[0]); }; i.click();
+}
+var openS = '';
+function sndBox(x) {
+  var d = document.createElement('div'), e = document.createElement('select'), f = document.createElement('button'), S = snd(x), c = sget(x); d.className = 'sp';
+  function op(v, t, par) { var o = document.createElement('option'); o.value = v; o.textContent = t; (par || e).appendChild(o); }
+  op('orig', 'الأصلي: ' + (ARS[x.s] || x.s)); op('none', 'من غير صوت'); if (S.own) op('own', 'من عندي: ' + S.t);
+  var g = document.createElement('optgroup'); g.label = 'المكتبة'; e.appendChild(g); Object.keys(SFX).sort().forEach(function (k) { if (k !== x.s && k.indexOf('Open_') !== 0 && (k.indexOf('RE_') !== 0 || x.g === 11)) op(k, (ARS[k] || '') + ' - ' + k, g); });
+  e.value = S.none ? 'none' : S.own ? 'own' : S.alt ? S.k : 'orig';
+  e.onchange = function () { if (busy) { e.value = S.none ? 'none' : S.own ? 'own' : S.alt ? S.k : 'orig'; return; } var v = e.value; if (v === 'own') return; sset(x, v === 'orig' ? null : v === 'none' ? { m: 'none' } : { m: 'lib', s: v }); draw(); if (v === 'none') { au.pause(); say(x.n + ': من غير صوت'); } else { say('صوت ' + x.n + ': ' + snd(x).t); play(x); } };
+  f.textContent = '📂 من جهازك'; f.onclick = function () { if (!busy) chooseSnd(x); };
+  f.ondragover = function (z) { z.preventDefault(); }; f.ondrop = function (z) { z.preventDefault(); keepSnd(x, z.dataTransfer.files[0]); };
+  d.appendChild(e); d.appendChild(f); return d;
+}
+// Texts of each drawn effect: every slot keeps its default, can be replaced, or deleted (false).
+var ONE = { glow: 1, neon_glow: 1, light_reveal: 1, edge_glow: 1, mask_reveal: 1, smoke_reveal: 1, particle_reveal: 1, glitch_reveal: 1, stroke_reveal: 1, wipe_reveal: 1, disintegrate: 1, rgb_split: 1, text_stretch: 1, text_mask_reveal: 1, text_rot3d: 1, text_shake: 1, extrude_3d: 1, tracking: 1, kinetic_hook: 1, gravity_drop: 1, giant_captions: 1, light_sweep: 1, text_scramble: 1, wave_text: 1, text_mask: 1, variable_font: 1, text_path: 1, count_up: 1, kinetic_typo: 1, typewriter: 1 };
+var MANY = { motion_toggle: ['الكلمة اللي بتقع=Reduce', 'الكلمة الثابتة=Motion', 'الرقم في الآخر=+22%'], prompt_bar: ['النص'], file_drop: ['النص'], title_card: ['النص'], video_card: ['النص'], line_draw: ['النص'], comment_cta: ['الكومنت', 'الاسم=user_101'], comment_drop: ['كومنت 1', 'كومنت 2', 'كومنت 3', 'كومنت 4', 'اسم 1=user_101', 'اسم 2=user_138', 'اسم 3=user_175', 'اسم 4=user_212'], storyboard_deck: [1, 2, 3, 4, 5].map(function (i) { return 'كارت ' + i + '=SCENE ' + i; }), nle_timeline: ['تراك 1=V2', 'تراك 2=V1', 'تراك 3=A1', 'تراك 4=A2'] };
+var BLANK = 'اكتب النص هنا';
+// l label, d default, b which part of the main text box fills it (-1 whole text, undefined none), must = cannot be deleted
+function slots(x) {
+  if (x.k !== 'c') return [];
+  if (x.t) { var h = x.h.split('|'); return x.t.split('|').map(function (d, i) { return { l: h[i].trim(), d: d.trim(), b: i }; }); }
+  if (ONE[x.d]) return [{ l: x.d === 'count_up' ? 'الرقم' : 'النص', d: x.d === 'count_up' ? '1500' : BLANK, b: -1, must: 1 }];
+  return (MANY[x.d] || []).map(function (q) { var p = q.split('='); return p[1] ? { l: p[0], d: p[1] } : { l: p[0], d: BLANK, b: -1 }; });
+}
+function tkey(x) { return 'txt_' + x.g + '_' + x.n; }
+function tget(x) { try { return JSON.parse(localStorage[tkey(x)] || '[]'); } catch (e) { return []; } }
+function tset(x, i, v) { var L = tget(x), n = slots(x).length; while (L.length < n) L.push(null); L[i] = v; if (L.some(function (q) { return q !== null; })) localStorage[tkey(x)] = J(L); else delete localStorage[tkey(x)]; }
+function texts(x) {
+  var L = tget(x), box = el('t').value.trim(), B = box.split('|');
+  return slots(x).map(function (s, i) { if (L[i] === false) return ''; if (typeof L[i] === 'string') return L[i]; var b = s.b === -1 ? box : s.b === undefined ? '' : (B[s.b] || '').trim(); return b || s.d; });
+}
+var openT = '';
+function txtBox(x) {
+  var d = document.createElement('div'); d.className = 'tp';
+  slots(x).forEach(function (s, i) {
+    var r = document.createElement('div'), l = document.createElement('span'), e = document.createElement('input'), k = document.createElement('button'), c = tget(x)[i]; r.className = 'tr';
+    l.textContent = s.l; e.placeholder = c === false ? 'محذوف' : s.d; e.value = typeof c === 'string' ? c : ''; e.disabled = c === false; e.dir = 'auto';
+    e.oninput = function () { tset(x, i, e.value.trim() ? e.value.trim() : null); mark(x); };
+    r.appendChild(l); r.appendChild(e);
+    if (!s.must) { k.textContent = c === false ? '↩' : '🗑'; k.title = c === false ? 'رجّع النص' : 'احذف النص ده'; if (c === false) k.style.background = '#7a2f2f'; k.onclick = function () { if (busy) return; tset(x, i, c === false ? null : false); draw(); }; r.appendChild(k); }
+    d.appendChild(r);
+  });
+  var a = document.createElement('div'); a.className = 'tr';
+  function bt(t, f) { var b = document.createElement('button'); b.textContent = t; b.onclick = function () { if (!busy) { f(); draw(); } }; a.appendChild(b); }
+  if (slots(x).length > 1 && !slots(x)[0].must) bt('🗑 احذف كل النصوص', function () { slots(x).forEach(function (s, i) { tset(x, i, false); }); });
+  bt('↩ رجّع الأصلي', function () { delete localStorage[tkey(x)]; }); d.appendChild(a);
+  return d;
+}
+function mark(x) { var b = el('tb_' + x.d); if (b) b.style.background = localStorage[tkey(x)] ? '#2f6b45' : ''; }
+
+// How many user pictures each drawn effect can use.
+var IMG = { glow: 1, neon_glow: 1, light_reveal: 1, edge_glow: 1, mask_reveal: 1, smoke_reveal: 1, particle_reveal: 1, glitch_reveal: 1, stroke_reveal: 1, wipe_reveal: 1, disintegrate: 1, rgb_split: 1, text_stretch: 1, text_rot3d: 1, extrude_3d: 1, icon_strike: 1, file_drop: 1, storyboard_deck: 5, reel_feed: 5, exploded_view: 4, shatter: 1, repeater: 10, shape_morph: 4, particles: 6, burst: 6, comment_cta: 1, comment_drop: 4, prompt_bar: 1, title_card: 1, nle_timeline: 8, line_draw: 1, light_sweep: 1, text_mask: 1, p_reward: 1, p_reciprocity: 3, p_ikea: 1, p_endowed: 1, p_curiosity: 1, p_trigger: 1, p_tamagotchi: 1, p_scarcity: 1, p_status: 1, p_proof: 5, p_currency: 1, p_identity: 1 };
+function pics(d) { try { return JSON.parse(localStorage['img_' + d] || '[]'); } catch (e) { return []; } }
+function setPics(d, L) { if (L.length) localStorage['img_' + d] = J(L); else delete localStorage['img_' + d]; }
+function fname(p) { return p.n; }
+/*RE*/
+function pmax(d) { return /__map2?$/.test(d) ? 4096 : 1920; }
+function wipe(L) { L.forEach(function (p) { if ((localStorage.re_proj || '').indexOf(p.p) >= 0) return; window.cep.fs.deleteFile(p.p); }); }
+// The picture is copied (max 1920 px) to Documents/TransitionSFX_Images, so moving the original breaks nothing.
+function keep(x, list) {
+  var m = IMG[x.d], F = [].slice.call(list, 0, m), old = pics(x.d), o = [];
+  if (!F.length) return; busy = true; say('بيحفظ الصورة...');
+  function fail(t) { wipe(o); busy = false; say(t, 1); }
+  ev('TSFX.imgdir()', function (r) {
+    if (r.indexOf('OK|') !== 0) return fail(String(r).replace('ERR ', ''));
+    (function nx() {
+      if (o.length === F.length) { setPics(x.d, o); wipe(old); busy = false; draw(); return say('اتحفظت: ' + o.map(fname).join('، ') + (list.length > m ? ' (أقصى عدد ' + m + ')' : '')); }
+      var f = F[o.length], u = URL.createObjectURL(f), im = new Image();
+      im.onerror = function () { fail('مش صورة مدعومة: ' + f.name + ' - استخدم PNG أو JPG أو WEBP'); };
+      im.onload = function () {
+        var k = Math.min(1, pmax(x.d) / Math.max(im.naturalWidth, im.naturalHeight)), c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.naturalWidth * k)); c.height = Math.max(1, Math.round(im.naturalHeight * k));
+        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); URL.revokeObjectURL(u);
+        var p = r.slice(3) + '/' + x.d + '_' + Date.now() + '_' + o.length + '.png', w = window.cep.fs.writeFile(p, c.toDataURL('image/png').split(',')[1], window.cep.encoding.Base64);
+        if (w.err) return fail('مش قادر أحفظ الصورة ' + w.err); o.push({ p: p, n: f.name }); nx();
+      };
+      im.src = u;
+    })();
+  });
+}
+function choose(x) {
+  var i = el('fi') || document.body.appendChild(document.createElement('input')); i.id = 'fi'; i.type = 'file'; i.accept = '.png,.jpg,.jpeg,.webp'; i.multiple = IMG[x.d] > 1; i.style.display = 'none'; i.value = '';
+  i.onchange = function () { if (!busy) keep(x, i.files); }; i.click();
+}
+// Reads the saved pictures into canvases (base64, so the drawing stays exportable), at most 1920 px.
+function load(d, cb) {
+  var L = IMG[d] ? pics(d) : [], o = [];
+  (function nx() {
+    if (o.length >= L.length) return cb('', o);
+    var p = L[o.length], r = window.cep.fs.readFile(p.p, window.cep.encoding.Base64), bad = 'ERR مش قادر أفتح الصورة: ' + fname(p) + ' - اختارها تاني أو شيلها بـ ✕';
+    if (r.err) return cb(bad);
+    var im = new Image();
+    im.onerror = function () { cb(bad); };
+    im.onload = function () {
+      var k = Math.min(1, pmax(d) / Math.max(im.width, im.height)), c = document.createElement('canvas'); c.width = Math.max(1, Math.round(im.width * k)); c.height = Math.max(1, Math.round(im.height * k));
+      var q = c.getContext('2d'); q.drawImage(im, 0, 0, c.width, c.height);
+      var a = q.getImageData(0, 0, c.width, c.height).data; for (var i = 3; i < a.length; i += 40) if (a[i] < 200) { c.alpha = true; break; }
+      o.push(c); nx();
+    };
+    im.src = 'data:image/png;base64,' + r.data;
+  })();
+}
+
+/*MOT*/
+// Full control box: colours, pictures, modes and a live preview. Saved per effect.
+var OPT = { motion_toggle: {
+  c: [['bg', 'الخلفية', '#f1ebea'], ['text', 'النص', '#0c0c0c'], ['accent', 'النقطة والزرار', '#ff4b0a'], ['off', 'الزرار مقفول', '#dccfc4'], ['knob', 'دايرة الزرار', '#ffffff'], ['line', 'خطوط الرسم', '#2a2626']],
+  i: [['bg', 'صورة الخلفية'], ['ball', 'صورة بدل النقطة'], ['logo', 'لوجو بدل الكلمة 2'], ['end', 'صورة بدل الرسم البياني']],
+  m: [['bg', 'شكل الخلفية', [['full', 'مالية الشاشة'], ['card', 'كارت فوق الفيديو'], ['none', 'شفافة (من غير خلفية)']]],
+    ['font', 'الخط', [['Segoe UI', 'Segoe UI'], ['Montserrat', 'Montserrat (إنجليزي)'], ['Arial', 'Arial'], ['Cairo', 'Cairo (عربي)'], ['Changa', 'Changa (عربي)'], ['Dubai', 'Dubai (عربي)'], ['Tahoma', 'Tahoma'], ['Impact', 'Impact']]],
+    ['cursor', 'سهم الماوس', [['yes', 'ظاهر'], ['no', 'مخفي']]], ['blur', 'بلور الحركة', [['yes', 'شغال'], ['no', 'مقفول']]]],
+  p: [['برتقالي (الأصلي)', {}], ['أزرق', { bg: '#eef3fb', text: '#0b1530', accent: '#2d6cff', off: '#c9d5ea', line: '#26324d' }], ['غامق', { bg: '#121318', text: '#f5f5f5', accent: '#ff5a1f', off: '#3a3d48', line: '#b9bcc8' }], ['أخضر', { bg: '#eef7f0', text: '#0d2416', accent: '#16a34a', off: '#c8dccd', line: '#29402f' }], ['بنفسجي غامق', { bg: '#1b1030', text: '#ffffff', accent: '#ff4fd8', off: '#4a3a6b', line: '#c9b8ee' }]]
+} };
+/*OPN*/
+// The 50 openings share one control box: every colour, picture, text, dot and sound of each scene.
+var OPI = [['bg', 'صورة الخلفية'], ['ball', 'صورة بدل النقطة'], ['draw', 'صورة بدل الرسمة'], ['logo', 'لوجو بدل الجملة 2']];
+var OPC = { bg: 'الخلفية', ink: 'الكلام', c: 'النقطة', bg2: 'الخلفية الأخيرة', ink2: 'الكلام الأخير', c2: 'النقطة الأخيرة' };
+var OPP = [['الأصلي', {}], ['أبيض وأزرق', { bg: '#f4f7ff', ink: '#0b1530', c: '#2d6cff' }], ['غامق وبرتقالي', { bg: '#121318', ink: '#f5f5f5', c: '#ff5a1f' }], ['أخضر غامق', { bg: '#0d2416', ink: '#f0fff4', c: '#3ddc84' }], ['بنفسجي', { bg: '#1b1030', ink: '#ffffff', c: '#ff4fd8' }], ['أصفر وأسود', { bg: '#ffd21f', ink: '#14120a', c: '#e5342b' }], ['كريمي وأحمر', { bg: '#fbf3e4', ink: '#2a1712', c: '#d6173f' }]];
+OPL.forEach(function (q) {
+  var k = q[0], d = 'op_' + k, s = OPN.S[k], n = 0;
+  MANY[d] = ['الجملة الأولى=' + q[3], 'الجملة الأخيرة=' + q[4]].concat(OPN.DATA[k].t.map(function (z) { return (z.l || 'الرسمة ' + (++n)) + '=' + z.d; }));
+  OPT[d] = { op: k, c: ['bg', 'ink', 'c', 'bg2', 'ink2', 'c2'].filter(function (r) { return s.roles[r]; }).map(function (r) { return [r, OPC[r], s.roles[r]]; }), dc: OPN.DATA[k].c, i: OPI, p: OPP,
+    m: [['bg', 'شكل الخلفية', [['full', 'مالية الشاشة'], ['card', 'كارت فوق الفيديو'], ['none', 'شفافة (من غير خلفية)']]],
+      ['font', 'الخط', [['DIN', 'DIN Black (الأصلي)'], ['OpnCairo', 'Cairo Black'], ['Changa', 'Changa'], ['Dubai', 'Dubai'], ['Montserrat', 'Montserrat (إنجليزي)'], ['Segoe UI', 'Segoe UI'], ['Tahoma', 'Tahoma'], ['Arial', 'Arial'], ['Impact', 'Impact (إنجليزي)']]],
+      ['blur', 'بلور الحركة', [['yes', 'شغال'], ['no', 'مقفول']]]] };
+});
+// The two bundled fonts are read once through CEP, so the drawing never starts with a fallback font.
+var opnQ = null;
+function opnFonts(cb) {
+  if (OPN.ready) return cb(''); if (opnQ) return opnQ.push(cb); opnQ = [cb]; var L = [['OpnDIN', 'OpenDIN.ttf'], ['OpnCairo', 'OpenCairo.ttf']];
+  function end(e) { var q = opnQ; opnQ = null; if (!e) OPN.ready = true; q.forEach(function (f) { f(e); }); }
+  (function nx() { if (!L.length) return end(''); var f = L.shift(), r = window.cep.fs.readFile(root + '/media/Fonts/' + f[1], window.cep.encoding.Base64); if (r.err) return end('ERR ملف الخط مش موجود: ' + f[1]);
+    function add(z) { document.fonts.add(z); nx(); } function url() { new FontFace(f[0], 'url("media/Fonts/' + f[1] + '")', { weight: '700' }).load().then(add, function (e) { end('ERR الخط ما اتفتحش: ' + f[1] + ' - ' + e.message); }); }
+    try { var b = atob(String(r.data).replace(/\s/g, '')), n = b.length, u = new Uint8Array(n); while (n--) u[n] = b.charCodeAt(n); new FontFace(f[0], u.buffer, { weight: '700' }).load().then(add, url); } catch (e) { url(); } })();
+}
+Object.keys(OPT).forEach(function (d) { OPT[d].i.forEach(function (q) { IMG[d + '__' + q[0]] = 1; }); });
+function oget(d) { try { return JSON.parse(localStorage['opt_' + d] || '{}'); } catch (e) { return {}; } }
+function oset(d, k, id, v) { var o = oget(d); o[k] = o[k] || {}; if (v === null) delete o[k][id]; else o[k][id] = v; localStorage['opt_' + d] = J(o); }
+// Colours and modes with their defaults, then the chosen pictures.
+function opts(d) { var P = OPT[d]; if (!P) return null; var o = oget(d), r = { c: {}, m: {}, img: {} }; if (P.op) { r.c = o.c || {}; P.m.forEach(function (q) { r.m[q[0]] = o.m && o.m[q[0]] || q[2][0][0]; }); ['dot', 'dot2'].forEach(function (k) { r.m[k] = o.m && o.m[k] || 'auto'; }); ['size', 'ts', 'is'].forEach(function (k) { r.m[k] = o.m && o.m[k] || 100; }); return r; } P.c.forEach(function (q) { r.c[q[0]] = o.c && o.c[q[0]] || q[2]; }); P.m.forEach(function (q) { r.m[q[0]] = o.m && o.m[q[0]] || q[2][0][0]; }); r.m.dot = o.m && o.m.dot || 'auto'; r.m.size = o.m && o.m.size || 100; return r; }
+function loadO(d, cb) {
+  if (OPT[d] && OPT[d].re) return REU.load(d, cb);
+  var r = opts(d); if (!r) return cb('', null); if (OPT[d].op && !OPN.ready) return opnFonts(function (e) { e ? cb(e) : loadO(d, cb); }); var L = OPT[d].i.slice();
+  (function nx() { if (!L.length) return cb('', r); var k = L.shift()[0]; load(d + '__' + k, function (e, im) { if (e) return cb(e); if (im[0]) r.img[k] = im[0]; nx(); }); })();
+}
+var openO = '', pvN = 0, pvT = 0, pvV = false;
+function optBox(x) {
+  if (OPT[x.d].re) return REU.box(x);
+  var P = OPT[x.d], d = document.createElement('div'); d.className = 'tp';
+  function row(t) { var r = document.createElement('div'), l = document.createElement('span'); r.className = 'tr'; l.textContent = t; r.appendChild(l); d.appendChild(r); return r; }
+  function bt(r, t, f, ti) { var b = document.createElement('button'); b.textContent = t; b.title = ti || ''; b.onclick = function () { if (!busy) f(b); }; r.appendChild(b); return b; }
+  function head(t) { var h = document.createElement('div'); h.textContent = t; h.style.cssText = 'color:#9cf;margin:8px 0 4px;font-size:12px'; d.appendChild(h); }
+  function sel(r, L, v, f) { var e = document.createElement('select'); e.style.cssText = 'flex:1;min-width:0;background:#333;color:#eee;border:1px solid #555;padding:4px'; L.forEach(function (q) { var o = document.createElement('option'); o.value = q[0]; o.textContent = q[1]; e.appendChild(o); }); e.value = v; e.onchange = function () { f(e.value); }; r.appendChild(e); return e; }
+  // live preview
+  var cv = document.createElement('canvas'), me = ++pvN, O = opts(x.d), g = cv.getContext('2d'), t0 = performance.now() - pvT * 1000, stop = false; cv.style.cssText = 'display:block;margin:0 auto 4px;background:repeating-conic-gradient(#444 0 25%,#555 0 50%) 0 0/16px 16px;max-width:100%';
+  function size() { cv.width = pvV ? 216 : 480; cv.height = pvV ? 384 : 270; cv.style.width = pvV ? '180px' : '100%'; } size(); d.appendChild(cv);
+  var bar = document.createElement('input'); bar.type = 'range'; bar.min = 0; bar.max = x.D; bar.step = .01; bar.style.padding = '0'; d.appendChild(bar);
+  var pr = document.createElement('div'); pr.className = 'tr'; d.appendChild(pr);
+  var pb = bt(pr, '⏸ وقف', function () { stop = !stop; if (!stop) t0 = performance.now() - pvT * 1000; pb.textContent = stop ? '▶ شغّل' : '⏸ وقف'; }); bt(pr, '▭ عرضي / ▯ طولي', function () { pvV = !pvV; size(); });
+  bar.oninput = function () { stop = true; pb.textContent = '▶ شغّل'; pvT = +bar.value; };
+  function fresh() { var i = O.img; O = opts(x.d); O.img = i; O.pv = 1; } O.pv = 1;
+  loadO(x.d, function (e, r) { if (e) return say(e.replace('ERR ', ''), 1); O.img = r.img; });
+  setTimeout(function tick() {
+    if (me !== pvN || openO !== x.d) return; if (!busy && cv.isConnected) { picker();
+      if (!stop) { pvT = ((performance.now() - t0) / 1000) % x.D; bar.value = pvT; }
+      g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.clearRect(0, 0, cv.width, cv.height); g.save(); try { var X = texts(x); FX[x.d](g, cv.width, cv.height, pvT, x.D, X, Math.min(cv.width, cv.height) / 1080, 0, [], X, O); } catch (e) { say('المعاينة: ' + e.message, 1); stop = true; } g.restore();
+    } setTimeout(tick, 40);
+  }, 0);
+  head('النصوص'); var tx = txtBox(x); tx.style.cssText = 'margin:0;padding:0;border:0'; d.appendChild(tx);
+  // click a dot of the word to make it the moving one, or click anywhere else to start the ball there
+  var PK = []; function picker() { if (!P.op || OPN.ready) PK.forEach(function (f) { f(); }); }
+  function mkPick(title, si, key, seek) { head(title); var pc = document.createElement('canvas'), pg = pc.getContext('2d'), geo = null, last = ''; pc.width = 620; pc.height = 300; pc.style.cssText = 'display:block;width:100%;background:#111;border:1px solid #444;cursor:crosshair;margin-bottom:4px'; d.appendChild(pc);
+  var nt = document.createElement('div'); nt.style.cssText = 'font-size:11px;color:#bbb;margin-bottom:4px'; d.appendChild(nt);
+  PK.push(one); function one() {
+    var AC = P.op ? OPN.roleHex(OPN.S[P.op], O.c, 'c') : O.c.accent, w = texts(x)[si], lg = si === 1 && O.img && O.img.logo, k = [w, O.m.font, O.m[key], O.m.size, AC, !!lg].join('|'); if (k === last) return; last = k; pg.setTransform(1, 0, 0, 1, 0, 0); pg.clearRect(0, 0, 620, 300);
+    var fnt = '700 100px "' + O.m.font + '", "Segoe UI", Tahoma, Arial, sans-serif', wo = w && !lg ? (P.op ? OPN.wordOf(w, OPN.fontOf(O.m.font), '#ffffff') : FX[x.d].word(w, fnt, '#ffffff')) : null; geo = null;
+    if (!wo) { nt.textContent = lg ? 'اللوجو مكان الكلمة: النقطة بتبدأ من فوقه. دوس في المربع لو عايزها تبدأ من مكان تاني.' : P.op ? 'الجملة دي محذوفة: النقطة في مكانها لوحدها.' : 'اكتب الكلمة الثابتة الأول.'; if (!w && !lg) return; }
+    var ww = wo ? wo.W / 4 : Math.min(420, 120 * lg.width / lg.height) + 90, z = Math.min(600 / ww, 300 / 245), by = wo ? 150 : 110; geo = { z: z, by: by, wo: wo }; pg.setTransform(z, 0, 0, z, 310, by * z + (300 - 245 * z) / 2); geo.oy = by * z + (300 - 245 * z) / 2;
+    if (wo) pg.drawImage(wo.c, -ww / 2, -150, ww, wo.H / 4); else pg.drawImage(lg, -(ww - 90) / 2, -95, ww - 90, (ww - 90) * lg.height / lg.width);
+    var D = wo ? wo.dots : [], p = String(O.m[key]), xy = p.match(/^xy:(-?[\d.]+),(-?[\d.]+)$/), s = xy || p === 'top' ? -1 : p === 'auto' ? (P.op ? Math.min(D.length - 1, OPN.S[P.op][si ? 'ib' : 'ia']) : 0) : Math.min(D.length - 1, +p);
+    D.forEach(function (o, i) { pg.beginPath(); pg.arc(o.x, o.y, o.r * 1.15 * (i === s ? O.m.size / 100 : 1), 0, 7); if (i === s) { pg.fillStyle = AC; pg.fill(); } pg.beginPath(); pg.arc(o.x, o.y, o.r + 5, 0, 7); pg.lineWidth = 2.5; pg.strokeStyle = i === s ? '#fff' : '#4ad'; pg.stroke(); });
+    if (xy) { pg.beginPath(); pg.arc(+xy[1], +xy[2], 10 * O.m.size / 100, 0, 7); pg.fillStyle = AC; pg.fill(); pg.lineWidth = 2.5; pg.strokeStyle = '#fff'; pg.stroke(); }
+    if (wo) nt.textContent = xy ? 'النقطة بتبدأ من المكان اللي اخترته.' : p === 'top' || !D.length ? (D.length ? 'النقطة بتبدأ من فوق الكلمة.' : 'الكلمة دي مفيهاش حروف منقوطة: النقطة بتبدأ من فوقها، أو دوس في أي مكان.') : 'فيها ' + D.length + ' نقطة، المختارة رقم ' + (s + 1) + '. دوس على غيرها، أو على أي مكان فاضي.';
+  }
+  function setDot(v) { oset(x.d, 'm', key, v); fresh(); pvT = seek; t0 = performance.now() - seek * 1000; picker(); }
+  pc.onclick = function (e) { if (busy || !geo) return; var b = pc.getBoundingClientRect(), X = ((e.clientX - b.left) * 620 / b.width - 310) / geo.z, Y = ((e.clientY - b.top) * 300 / b.height - geo.oy) / geo.z, n = -1, m = 1e9; if (geo.wo) geo.wo.dots.forEach(function (o, i) { var q = Math.hypot(o.x - X, o.y - Y); if (q < m && q < o.r + 9) { m = q; n = i; } }); setDot(n >= 0 ? String(n) : 'xy:' + X.toFixed(1) + ',' + (Y).toFixed(1)); };
+  var d3 = document.createElement('div'); d3.className = 'tr'; d.appendChild(d3); bt(d3, P.op ? 'الأصلية (تلقائي)' : 'أول نقطة (تلقائي)', function () { setDot('auto'); }); bt(d3, 'من فوق الكلمة', function () { setDot('top'); }); }
+  if (P.op) { mkPick('النقطة اللي بتطلع من الجملة الأولى (دوس عليها)', 0, 'dot', .6); mkPick('النقطة اللي بتنزل عليها في الجملة الأخيرة', 1, 'dot2', 3.1); } else mkPick('النقطة اللي بتتحرك (دوس عليها)', 1, 'dot', 1.6);
+  var dr = row('حجم النقطة'), ds = document.createElement('input'); ds.type = 'range'; ds.min = 60; ds.max = 220; ds.value = O.m.size; ds.style.padding = '0'; ds.oninput = function () { oset(x.d, 'm', 'size', +ds.value); fresh(); picker(); }; dr.appendChild(ds); bt(dr, '↩', function () { ds.value = 100; oset(x.d, 'm', 'size', null); fresh(); picker(); });
+  function slide(t, k, a, b) { var r = row(t), e = document.createElement('input'); e.type = 'range'; e.min = a; e.max = b; e.value = O.m[k]; e.style.padding = '0'; e.oninput = function () { oset(x.d, 'm', k, +e.value); fresh(); }; r.appendChild(e); bt(r, '↩', function () { e.value = 100; oset(x.d, 'm', k, null); fresh(); }); }
+  if (P.op) slide('حجم الكلام', 'ts', 40, 160);
+  head('الألوان'); var pal = row('ألوان جاهزة'); sel(pal, [['', 'اختار...']].concat(P.p.map(function (q, i) { return [String(i), q[0]]; })), '', function (v) { if (v === '') return; var o = oget(x.d); o.c = P.p[+v][1]; localStorage['opt_' + x.d] = J(o); draw(); });
+  P.c.forEach(function (q) {
+    var now = P.op ? OPN.roleHex(OPN.S[P.op], O.c, q[0]) : O.c[q[0]], r = row(q[1]), c = document.createElement('input'), h = document.createElement('input'); c.type = 'color'; c.value = now; if (P.op) c.onchange = function () { draw(); }; c.style.cssText = 'flex:0 0 44px;width:44px;height:26px;padding:1px;margin-left:4px'; h.value = now; h.dir = 'ltr'; h.maxLength = 7;
+    c.oninput = function () { h.value = c.value; h.style.color = ''; oset(x.d, 'c', q[0], c.value); fresh(); };
+    h.oninput = function () { var v = h.value.trim(); if (v.charAt(0) !== '#') v = '#' + v; var ok = /^#[0-9a-f]{6}$/i.test(v); h.style.color = ok ? '' : '#f88'; if (ok) { c.value = v; oset(x.d, 'c', q[0], v); fresh(); } };
+    r.appendChild(c); r.appendChild(h); bt(r, '↩', function () { oset(x.d, 'c', q[0], null); c.value = h.value = q[2]; h.style.color = ''; fresh(); if (P.op) draw(); }, 'اللون الأصلي');
+  });
+  // every other colour of the drawing: hover to see in the preview what it paints
+  if (P.op && P.dc.length) {
+    head('ألوان الرسمة (قف على اللون يولّع في المعاينة، ودوس تغيّره)'); var gd = document.createElement('div'); gd.style.cssText = 'display:flex;flex-wrap:wrap;margin-bottom:4px'; d.appendChild(gd);
+    P.dc.forEach(function (z) { var c = document.createElement('input'); c.type = 'color'; c.value = O.c['x' + z] || z; c.title = z; c.style.cssText = 'flex:0 0 38px;width:38px;height:28px;padding:1px;margin:0 0 4px 4px;cursor:pointer' + (O.c['x' + z] ? ';border-color:#6c6' : ''); c.onmouseenter = function () { O.flash = z; }; c.onmouseleave = function () { O.flash = ''; }; c.oninput = function () { oset(x.d, 'c', 'x' + z, c.value); fresh(); c.style.borderColor = '#6c6'; }; gd.appendChild(c); });
+    var gr = document.createElement('div'); gr.className = 'tr'; d.appendChild(gr); bt(gr, '↩ رجّع ألوان الرسمة', function () { P.dc.forEach(function (z) { oset(x.d, 'c', 'x' + z, null); }); draw(); });
+  }
+  head('الصور (اختياري)');
+  P.i.forEach(function (q) {
+    var k = { d: x.d + '__' + q[0], n: q[1] }, r = row(q[1]), L = pics(k.d); r.firstChild.style.width = '130px';
+    var b = bt(r, L.length ? '🖼 ' + fname(L[0]).slice(0, 18) : '🖼 اختار صورة', function () { choose(k); }, L.length ? fname(L[0]) : 'أو اسحب الصورة هنا'); b.style.flex = '1'; if (L.length) b.style.background = '#2f6b45';
+    b.ondragover = function (e) { e.preventDefault(); }; b.ondrop = function (e) { e.preventDefault(); if (!busy) keep(k, e.dataTransfer.files); };
+    if (L.length) bt(r, '✕', function () { wipe(L); setPics(k.d, []); draw(); }, 'شيل الصورة');
+  });
+  if (P.op) { slide('حجم صورة الرسمة', 'is', 40, 160); head('الصوت'); var sx = sndBox(x); d.appendChild(sx); var sp = document.createElement('div'); sp.className = 'tr'; d.appendChild(sp); bt(sp, '▶ اسمع الصوت', function () { play(x); }); }
+  head('الشكل'); P.m.forEach(function (q) { sel(row(q[1]), q[2], O.m[q[0]], function (v) { oset(x.d, 'm', q[0], v); fresh(); }); });
+  var z = document.createElement('div'); z.className = 'tr'; z.style.marginTop = '8px'; d.appendChild(z);
+  var pl = bt(z, '✚ حطه على التايملاين', function () { go(x); }); pl.style.cssText = 'flex:1;background:#2d6cdf;padding:8px';
+  bt(z, '↩ رجّع الألوان والشكل', function () { delete localStorage['opt_' + x.d]; draw(); });
+  return d;
+}
+/*ENDMOT*/
+
+// Draws the layer frame by frame, encodes it with ffmpeg (alpha + sound), then hands the file back.
+function render(x, inf, D, done) { load(x.d, function (e, im) { if (e) return done(e); loadO(x.d, function (e2, O) { e2 ? done(e2) : render2(x, inf, D, done, im, O); }); }); }
+function render2(x, inf, D, done, im, O) {
+  var W = +inf[1], H = +inf[2], tb = +inf[3], ff = inf[4], od = inf[5], td = inf[6];
+  if (!ff) return done('ERR برنامج ffmpeg مش موجود على الجهاز');
+  var k = Math.min(1, 1920 / Math.max(W, H)), w = 2 * Math.round(W * k / 2), h = 2 * Math.round(H * k / 2), fps = 254016000000 / tb, N = Math.max(2, Math.round(D * fps)), U = Math.min(w, h) / 1080;
+  var c = document.createElement('canvas'); c.width = w; c.height = h; var g = c.getContext('2d'), X = texts(x), txt = x.t ? X : X[0] || '', id = x.d + '_' + Date.now(), i = 0, files = [];
+  function clean() { files.forEach(function (f) { window.cep.fs.deleteFile(f); }); }
+  function step() {
+    for (var b = 0; b < 2 && i < N; b++, i++) {
+      g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, w, h); g.save();
+      try { FX[x.d](g, w, h, i / fps, D, txt, U, i, im, X, O); } catch (e) { clean(); return done('ERR رسم: ' + e.message); }
+      g.restore();
+      var f = td + '/' + id + '_' + ('0000' + i).slice(-5) + '.png', r = window.cep.fs.writeFile(f, c.toDataURL('image/png').split(',')[1], window.cep.encoding.Base64);
+      files.push(f); if (r.err) { clean(); return done('ERR كتابة الملف ' + r.err); }
+    }
+    say('بيتجهز ' + Math.round(i / N * 100) + '%');
+    if (i < N) return setTimeout(step, 0);
+    var o = od + '/' + id + '.mov', L = N / fps;
+    var OQ = O && O.re && O.P.src !== 'none', p = window.cep.process.createProcess(ff, '-v', 'error', '-y', '-framerate', '254016000000/' + tb, '-i', td + '/' + id + '_%05d.png', '-an', '-c:v', 'prores_ks', '-profile:v', OQ ? '3' : '4444', '-pix_fmt', OQ ? 'yuv422p10le' : 'yuva444p10le', '-alpha_bits', OQ ? '0' : '16', '-qscale:v', OQ ? '9' : '13', '-vendor', 'apl0', '-vf', 'scale=out_color_matrix=bt709:out_range=tv', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', o);
+    if (p.err) { clean(); return done('ERR ffmpeg ' + p.err); }
+    var t0 = Date.now(), iv = setInterval(function () {
+      var run = window.cep.process.isRunning(p.data); if (run.data && Date.now() - t0 < 120000) return;
+      clearInterval(iv); clean(); var st = window.cep.fs.stat(o); if (st.err) return done('ERR ffmpeg ما طلعش ملف');
+      done('OK', o, L, Math.max(W / w, H / h) * 100);
+    }, 200);
+  }
+  step();
+}
+function cfx(x, p, sound, cb) { ev('TSFX.clipfx(' + J(CF[x.f]) + ',' + J(x.n) + ',' + (sound ? sargs(x) : '"",0,0') + ',' + (x.at || 0) + ',' + J(p) + ')', cb); }
+function run(x, cb) {
+  var S0 = snd(x); if (S0.p && window.cep.fs.stat(S0.p).err) return cb('ERR ملف الصوت مش موجود: ' + S0.t + ' - اختاره تاني من 🔊');
+  if (x.k === 'o' || x.k === 'b') return ev('TSFX.vertical()', function (v) {
+    var p = x.k === 'o' ? root + '/media/Overlays_' + (v == '1' ? '9x16' : '16x9') + '/' + x.f : '';
+    ev('TSFX.run(' + [x.k, x.r || x.n, p].map(J).join(',') + ',.5,1,0.8,' + sargs(x) + ')', cb);
+  });
+  if (x.k === 'f') return cfx(x, '', true, cb);
+  if (x.k === 'z') { var Dz = Math.max(.3, Math.min(15, parseFloat(el('d').value) || x.D)); return ev('TSFX.freeze(' + Dz + ',' + sargs(x) + ',' + (x.at || 0) + ')', function (z) { cb(z === 'OK' ? 'OK ' + x.n : z); }); }
+  var D = parseFloat(el('d').value) || x.D; D = Math.max(x.min || .6, Math.min(x.max || 15, D)); if (x.f) D = x.D;
+  ev('TSFX.info()', function (r) {
+    if (r.indexOf('OK') !== 0) return cb(r);
+    ev('TSFX.canPlace(' + D + ',' + sargs(x) + ',' + (x.at || 0) + ')', function (q) {
+      if (q !== 'OK') return cb(q);
+      ev('TSFX.pos()', function (p) {
+        render(x, r.split('|'), D, function (e, f, L, sc) {
+          if (e !== 'OK') return cb(e);
+          function pl() { ev('TSFX.place(' + J(f) + ',' + L + ',' + sc + ',' + J(p) + ',' + sargs(x) + ',' + (x.at || 0) + ')', function (z) { cb(z === 'OK' ? 'OK ' + x.n : z); }); }
+          // clip effect first: afterwards the new layer itself would be the clip under the playhead
+          if (x.f) cfx(x, p, false, function (z) { z.indexOf('OK') === 0 ? pl() : cb(z); }); else pl();
+        });
+      });
+    });
+  });
+}
+function go(x) { if (busy) return; busy = true; say('...'); run(x, function (r) { busy = false; var ok = String(r).indexOf('OK') === 0; say(ok ? 'تم: ' + x.n : String(r).replace('ERR ', ''), !ok); }); }
+var ALL = NEWFX.concat(BASE), GR = [['r', '🏢 Real Estate - عقارات بكاميرا درون'], ['h', '🎬 بدايات فيديوهات - 50 بداية أنيميشن'], ['k', 'موشن بتحكم كامل (افتح 🎛)'], ['c', 'نصوص ورسم (اكتب النص فوق)'], ['p', 'مبادئ نفسية (افصل النصوص بعلامة | )'], ['f', 'تأثيرات على الكليب'], ['m', 'حركة وانتقالات على الكليب'], ['l', 'إضاءة وظهور (صورة أو نص)'], ['t', 'حركات نصوص'], ['x', 'انتقالات من القوايم'], ['o', 'انتقالات جاهزة بالصوت'], ['b', 'انتقالات بريمير + صوت']];
+function grp(x) { if (x.g === 11) return 'r'; if (x.g === 10) return 'h'; if (x.g === 9) return 'k'; if (x.g === 6) return 'm'; if (x.g === 7) return 'l'; if (x.g === 8) return 't'; return x.g === 5 ? 'p' : x.g === 'o' || x.g === 'b' ? x.g : x.k === 'c' || x.k === 'f' ? x.k : 'x'; }
+function draw() {
+  var q = el('q').value.toLowerCase(), l = el('l'); l.innerHTML = '';
+  GR.forEach(function (G) {
+    var L = ALL.filter(function (x) { return grp(x) === G[0] && (x.n + x.a + x.s).toLowerCase().indexOf(q) >= 0; }); if (!L.length) return;
+    var h = document.createElement('h3'); h.textContent = G[1]; l.appendChild(h); if (G[0] === 'h' || G[0] === 'r') { var ok = G[0] === 'h' ? 'openH' : 'openR', op = !!q || !!localStorage[ok]; h.textContent = (op ? '▾ ' : '◂ ') + G[1] + (op ? '' : ' (دوس تفتح)'); h.style.cssText = 'cursor:pointer;background:#2b3a55;padding:8px;border-radius:4px'; h.onclick = function () { if (localStorage[ok]) delete localStorage[ok]; else localStorage[ok] = 1; draw(); }; if (!op) return; }
+    L.forEach(function (x) {
+      var r = document.createElement('div'), a = document.createElement('button'), sm = document.createElement('small'), b = document.createElement('button'); r.className = 'r'; a.className = 'a'; a.textContent = x.n + ' - ' + x.a; var S = snd(x); sm.textContent = S.t; if (S.alt) sm.style.color = '#8f8'; if (x.h) { var hn = document.createElement('small'); hn.textContent = 'النص: ' + x.h; a.appendChild(hn); a.title = 'اللي هيتكتب لو سبت خانة النص فاضية: ' + x.t; } a.appendChild(sm); a.onclick = function () { go(x); };
+      b.textContent = '▶'; b.title = 'اسمع الصوت'; b.onclick = function () { play(x); }; r.appendChild(a);
+      if (x.k === 'c' && IMG[x.d]) {
+        var P = pics(x.d), im = document.createElement('button'); im.className = 'im'; im.textContent = P.length ? '🖼' + (P.length > 1 ? P.length : '✓') : '🖼'; if (P.length) im.style.background = '#2f6b45';
+        im.title = P.length ? P.map(fname).join('، ') : 'اختار صورة من عندك' + (IMG[x.d] > 1 ? ' (لحد ' + IMG[x.d] + ')' : ''); im.onclick = function () { if (!busy) choose(x); }; im.ondragover = function (e) { e.preventDefault(); }; im.ondrop = function (e) { e.preventDefault(); if (!busy) keep(x, e.dataTransfer.files); }; r.appendChild(im);
+        if (P.length) { var del = document.createElement('button'); del.textContent = '✕'; del.title = 'ارجع للشكل الأصلي'; del.onclick = function () { if (busy) return; wipe(P); setPics(x.d, []); draw(); say(x.n + ': رجع للشكل الأصلي'); }; r.appendChild(del); }
+      }
+      if (OPT[x.d]) { var ob = document.createElement('button'); ob.className = 'im'; ob.textContent = '🎛'; ob.title = 'الصور والنصوص والألوان'; if (openO === x.d || localStorage['opt_' + x.d] || localStorage['re_' + x.d]) ob.style.background = '#2f6b45'; ob.onclick = function () { openO = openO === x.d ? '' : x.d; pvT = 0; if (openO) pvV = OPT[x.d].re ? localStorage.reV !== '0' : !!OPT[x.d].op; draw(); }; r.appendChild(ob); }
+      if (slots(x).length && !OPT[x.d]) { var tb = document.createElement('button'); tb.className = 'im'; tb.id = 'tb_' + x.d; tb.textContent = '✏️'; tb.title = 'غيّر النصوص أو احذفها'; if (localStorage[tkey(x)]) tb.style.background = '#2f6b45'; tb.onclick = function () { openT = openT === tkey(x) ? '' : tkey(x); draw(); }; r.appendChild(tb); }
+      var sb = document.createElement('button'); sb.className = 'im'; sb.textContent = S.none ? '🔇' : '🔊'; sb.title = 'غيّر الصوت أو شيله'; if (S.alt) sb.style.background = '#2f6b45';
+      sb.onclick = function () { openS = openS === skey(x) ? '' : skey(x); draw(); }; r.appendChild(sb);
+      r.appendChild(b); l.appendChild(r); if (OPT[x.d] && openO === x.d) l.appendChild(optBox(x)); if (openT === tkey(x) && x.k === 'c') l.appendChild(txtBox(x)); if (openS === skey(x)) l.appendChild(sndBox(x));
+    });
+  });
+}
+el('q').oninput = draw; draw();

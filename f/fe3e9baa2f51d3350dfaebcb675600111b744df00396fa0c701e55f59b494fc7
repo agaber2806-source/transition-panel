@@ -1,0 +1,52 @@
+// "Check the panel": says what is missing on this computer and what to do about it. Changes nothing.
+var HLT = (function () {
+  var AE = TSFXD.app === 'AEFT', box, out, bt, busy = false, res = [];
+  function $(t, s, x) { var e = document.createElement(t); if (s) e.style.cssText = s; if (x !== undefined) e.textContent = x; return e; }
+  function has(p) { return !!p && !window.cep.fs.stat(p).err; }
+  var ROOT = decodeURIComponent(location.pathname).replace(/^\/([A-Za-z]:)/, '$1').replace(/\/[^\/]*$/, '');
+  function row(ok, t, fix) { res.push([ok, t, fix || '']); var r = $('div', 'padding:5px 2px;border-bottom:1px solid #333;font-size:12px;line-height:1.6'); r.appendChild($('div', 'color:' + (ok === 1 ? '#9fe0b0' : ok ? '#ffd27a' : '#ff9a9a'), (ok === 1 ? '✔ ' : ok ? '⚠ ' : '✖ ') + t)); if (fix) r.appendChild($('div', 'color:#bbb', fix)); out.appendChild(r); }
+  // runs a program and collects its text; the text must be read all the time or the program stops
+  function run(x, a, max, cb) {
+    var p = window.cep.process.createProcess.apply(window.cep.process, [x].concat(a)), t = Date.now(), s = ''; if (p.err) return cb(1, '');
+    function eat() { try { window.cep.process.stdout(p.data, function (d) { s += d || ''; }); window.cep.process.stderr(p.data, function (d) { s += d || ''; }); } catch (e) {} }
+    eat(); var iv = setInterval(function () { eat(); if (window.cep.process.isRunning(p.data).data) { if (Date.now() - t > max) { clearInterval(iv); window.cep.process.terminate(p.data); cb(2, s); } return; } clearInterval(iv); setTimeout(function () { cb(0, s); }, 120); }, 120);
+  }
+  var AGAIN = 'شغّل Install.bat من فولدر Panel_Installer تاني';
+  function media() {
+    var N = { SFX: 107, Fonts: 2, Overlays_16x9: 18, Overlays_9x16: 18 }, bad = []; Object.keys(N).forEach(function (d) { var r = window.cep.fs.readdir(ROOT + '/media/' + d); if (r.err || r.data.length < N[d]) bad.push(d); });
+    if (bad.length) row(0, 'ملفات ناقصة من البانل: ' + bad.join('، '), AGAIN); else row(1, 'الأصوات والخطوط والانتقالات كاملة');
+  }
+  function write(dir, name) { var f = dir + '/tsfx_check_' + Date.now() + '.txt', e = !dir || window.cep.fs.writeFile(f, 'ok').err; if (!e) window.cep.fs.deleteFile(f); if (e) row(0, 'مش قادر أكتب في ' + name, dir); return !e; }
+  function ffm(ff, tmp, cb) {
+    if (!ff) { row(0, 'برنامج ffmpeg مش موجود', 'من غيره مفيش كتابة ولا خرايط ولا كابشن. ' + AGAIN); return cb(); }
+    var o = tmp + '/tsfx_check_' + Date.now() + '.mov'; window.cep.fs.makedir(tmp);
+    run(ff, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=red@0.5:s=320x180:d=0.3,format=yuva444p10le', '-c:v', 'prores_ks', '-profile:v', '4444', o], 30000, function (e, s) { var k = has(o); window.cep.fs.deleteFile(o); if (k) row(1, 'ffmpeg شغال وبيطلّع فيديو'); else row(0, 'ffmpeg موجود بس مش شغال', (s || '').slice(0, 160) || AGAIN); cb(); });
+  }
+  function whisper(ff, td, cb) {
+    if (AE) return cb(); var W = CAPU.home(); if (!W) { row(2, 'الكابشن التلقائي مش متسطب', 'باقي البانل شغال عادي. لو محتاجه: ' + AGAIN); return cb(); }
+    if (!ff) { row(2, 'الكابشن التلقائي محتاج ffmpeg الأول'); return cb(); }
+    // one real second through the whole model: the only proof that it works here
+    var id = td + '/tsfx_check_w' + Date.now(), t = Date.now(); bt.textContent = 'بجرّب الكابشن (لحد دقيقة أو اتنين)...';
+    run(ff, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=f=300:d=1.5', '-ac', '1', '-ar', '16000', id + '.wav'], 30000, function () {
+      run(W.x, ['-m', W.m, '-l', 'ar', '-np', '-oj', '-f', id + '.wav', '-of', id], 300000, function (e, s) {
+        var k = has(id + '.json'), n = Math.round((Date.now() - t) / 1000); window.cep.fs.deleteFile(id + '.wav'); window.cep.fs.deleteFile(id + '.json');
+        if (k) row(1, 'الكابشن التلقائي شغال' + (n > 30 ? '، بس بطيء على الجهاز ده (مفيش كارت NVIDIA مناسب)' : '')); else row(0, 'برنامج الكابشن موجود بس مش شغال', AGAIN); cb();
+      });
+    });
+  }
+  function host() { var h = {}; try { h = JSON.parse(window.__adobe_cep__.getHostEnvironment()); } catch (e) {} var v = parseFloat(h.appVersion) || 0, ok = AE ? v >= 18 : v >= 15; row(ok ? 1 : 2, (AE ? 'After Effects ' : 'Premiere ') + (h.appVersion || '؟'), ok ? '' : 'البانل معمول لنسخة 2021 فأحدث'); }
+  function data() { var s = TSFXD.save(), o = TSFXD.read(TSFXD.file); if (o) row(1, 'بياناتك متسجلة (' + Object.keys(o.data).length + ' حاجة محفوظة)', TSFXD.file); else if (!TSFXD.count()) row(1, 'لسه مفيش بيانات محفوظة'); else row(0, 'مش قادر أحفظ نسخة من بياناتك', TSFXD.home); }
+  function check(cb) {
+    if (busy) return; busy = true; res = []; out.innerHTML = ''; bt.textContent = 'بفحص...'; host(); media();
+    ev(AE ? 'TSFX.tools()' : 'TSFX.tools()', function (r) {
+      var q = String(r).split('|'), ok = q[0] === 'OK'; if (!ok) row(0, 'الجزء اللي بيكلم البرنامج مش شغال', 'اقفل البرنامج وافتحه تاني'); var ff = ok ? q[1] : '', od = ok ? q[2] : '', td = ok ? q[3] : ''; window.cep.fs.makedir(td); window.cep.fs.makedir(od);
+      if (ok && write(od, 'فولدر الفيديوهات اللي بتتعمل') & write(td, 'الفولدر المؤقت')) row(1, 'فولدرات الحفظ شغالة', od);
+      ffm(ff, td, function () { whisper(ff, td, function () { data(); var b = res.filter(function (x) { return x[0] === 0; }).length; var e = $('div', 'padding:8px 2px;font-weight:700;color:' + (b ? '#ff9a9a' : '#9fe0b0'), b ? 'فيه ' + b + ' حاجة محتاجة تتصلح' : 'البانل سليم وجاهز ✔'); out.insertBefore(e, out.firstChild); bt.textContent = '🩺 افحص تاني'; busy = false; if (cb) cb(res); }); });
+    });
+  }
+  function init() {
+    box = $('div', 'margin:14px 0 8px;border:1px solid #3c5a46;border-radius:5px;background:#202225'); bt = $('button', 'width:100%;background:#28493a;color:#b9f0cd;border:0;border-radius:4px;padding:9px;cursor:pointer;font:700 13px "Segoe UI",Tahoma', '🩺 افحص البانل'); bt.onclick = function () { check(); }; out = $('div', 'padding:0 8px'); box.appendChild(bt); box.appendChild(out); document.body.appendChild(box);
+    if (TSFXD.back) { out.appendChild($('div', 'padding:6px 2px;font-size:12px;color:#9fe0b0', 'رجّعت بياناتك المحفوظة (' + TSFXD.back + ')')); }
+  }
+  init(); return { check: check, get res() { return res; }, get busy() { return busy; } };
+})();

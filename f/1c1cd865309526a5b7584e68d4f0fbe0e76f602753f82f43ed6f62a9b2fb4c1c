@@ -1,0 +1,57 @@
+// After Effects panel: only the Real Estate list. Its button draws the films and builds the scene in After Effects
+// (camera, points, texts) instead of placing one video in Premiere.
+(function () {
+  GR = GR.filter(function (g) { return g[0] !== 'b'; }); ALL = ALL.filter(function (x) { return x.k !== 'b'; }); if (localStorage.openR === undefined) localStorage.openR = 1; // Premiere's own transitions do not exist in After Effects
+  // folders are made by the panel: After Effects scripts may not be allowed to write files
+  ev = function (x, cb) { cs.evalScript(x, function (r) { if (/^TSFX\.imgdir/.test(x) && String(r).indexOf('OK|') === 0) window.cep.fs.makedir(r.slice(3)); if (/^TSFX\.info3/.test(x) && String(r).indexOf('OK|') === 0) { window.cep.fs.makedir(r.split('|')[5]); window.cep.fs.makedir(r.split('|')[6]); } if (cb) cb(r); }); };
+  var SZ = [['1920x1080', '16:9 عرض'], ['1080x1920', '9:16 طول'], ['1080x1080', '1:1 مربع'], ['1080x1350', '4:5 انستجرام'], ['3840x2160', '4K عرض']];
+  var FPS = [['30', '30 كادر'], ['25', '25 كادر'], ['24', '24 كادر'], ['29.97', '29.97 كادر'], ['60', '60 كادر']];
+  function cfg() { var o; try { o = JSON.parse(localStorage.aeCfg || '{}'); } catch (e) { o = {}; } return Object.assign({ sz: '1920x1080', fps: '30', lay: 1, ed: 1 }, o); }
+  function setCfg(k, v) { var o = cfg(); o[k] = v; localStorage.aeCfg = J(o); }
+  var bar = document.createElement('div'); bar.className = 'tp'; bar.id = 'aeBar'; el('l').parentNode.insertBefore(bar, el('l'));
+  function row() { var r = document.createElement('div'); r.className = 'tr'; bar.appendChild(r); return r; }
+  function sel(r, L, k) { var e = document.createElement('select'); e.style.cssText = 'flex:1;min-width:0;background:#333;color:#eee;border:1px solid #555;padding:4px;margin-left:4px'; L.forEach(function (q) { var o = document.createElement('option'); o.value = q[0]; o.textContent = q[1]; e.appendChild(o); }); e.value = cfg()[k]; e.onchange = function () { setCfg(k, e.value); }; r.appendChild(e); return e; }
+  function chk(r, t, k, ti) { var l = document.createElement('label'), c = document.createElement('input'); c.type = 'checkbox'; c.checked = !!cfg()[k]; c.style.cssText = 'width:auto;margin:0 0 0 4px'; c.onchange = function () { setCfg(k, c.checked ? 1 : 0); }; l.title = ti; l.style.cssText = 'flex:1;font-size:12px;color:#ccc;cursor:pointer'; l.appendChild(c); l.appendChild(document.createTextNode(t)); r.appendChild(l); }
+  var r1 = row(); sel(r1, SZ, 'sz'); sel(r1, FPS, 'fps');
+  var r2 = row(); chk(r2, 'طبقات منفصلة', 'lay', 'المبنى لوحده والنيون لوحده والأرض لوحدها، عشان تشتغل على كل واحد'); chk(r2, 'النصوص تتعدل', 'ed', 'النصوص والبوكسات تتعمل طبقات أفتر تكتب فيها على طول من غير ما ترسم تاني');
+  var stop = document.createElement('button'); stop.textContent = '■ وقّف'; stop.style.display = 'none'; stop.onclick = function () { AE.stop(); }; r2.appendChild(stop);
+  el('t').style.display = el('d').style.display = 'none'; el('s').textContent = 'احفظ مشروع الأفتر الأول، وبعدين اختار قالب ودوس ✚ ابنيه في أفتر';
+
+  // the button of every template
+  var run0 = run;
+  run = function (x, cb) {
+    if (grp(x) !== 'r') return run0(x, cb);
+    var S0 = snd(x); if (S0.p && window.cep.fs.stat(S0.p).err) return cb('ERR ملف الصوت مش موجود: ' + S0.t + ' - اختاره تاني من 🔊');
+    ev('TSFX.info()', function (r) {
+      if (String(r).indexOf('OK') !== 0) return cb(r); var q = r.split('|'); if (!q[2]) return cb('ERR برنامج ffmpeg مش موجود على الجهاز');
+      loadO(x.d, function (e, O) {
+        if (e) return cb(e); var c = cfg(), wh = c.sz.split('x'), d = new Date(), st = ('0' + d.getHours()).slice(-2) + ('0' + d.getMinutes()).slice(-2) + ('0' + d.getSeconds()).slice(-2);
+        var name = x.n.replace(/^\d+ /, ''), id = name.replace(/\s+/g, '_') + '_' + st, dir = q[1] + '/RE_' + id, mk = window.cep.fs.makedir(dir);
+        if (mk.err && window.cep.fs.stat(dir).err) return cb('ERR مش قادر أعمل فولدر جنب المشروع (' + mk.err + ')');
+        var P = JSON.parse(J(O.P)); P.D = Math.max(x.min || 2, Math.min(x.max || 60, +P.D || 8));
+        stop.style.display = ''; var t0 = Date.now();
+        AE.render(P, O.img || {}, { W: +wh[0], H: +wh[1], fps: AE.FR[c.fps], lay: c.lay, ed: c.ed, name: name, id: id, dir: dir, ff: q[2] }, function (err, plan, Jp) {
+          stop.style.display = 'none'; if (err) { window.cep.fs.deleteFile(dir); return cb('ERR ' + err); }
+          if (S0.p) { Jp.wav = S0.p; Jp.wavAt = 0; window.cep.fs.writeFile(plan, J(Jp).replace(/[\u007f-\uffff]/g, function (z) { return '\\u' + ('000' + z.charCodeAt(0).toString(16)).slice(-4); })); }
+          say('بيبني المشهد في أفتر...'); setTimeout(function () {
+            ev('TSFX.build(' + J(plan) + ')', function (z) { var ok = String(z).indexOf('OK') === 0; if (ok) pts(); cb(ok ? 'OK ' + x.n + ' (' + Math.round((Date.now() - t0) / 1000) + ' ثانية)' : z); });
+          }, 50);
+        });
+      });
+    });
+  };
+  go = function (x) { if (busy) return; busy = true; say('...'); run(x, function (r) { busy = false; var ok = String(r).indexOf('OK') === 0; say(ok ? 'تم: ' + String(r).slice(3) + (grp(x) === 'r' ? ' - الفيديوهات في فولدر RE_ جنب مشروعك' : '') : String(r).replace('ERR ', ''), !ok); }); };
+
+  // 📍 sticking things to the points of the place
+  var pb = document.createElement('div'); pb.className = 'tp'; pb.innerHTML = '<div style="color:#9cf;margin-bottom:6px;font-size:12px">📍 لزق على نقطة (في الكومبوزيشن المفتوحة)</div>'; bar.parentNode.insertBefore(pb, el('l'));
+  var r3 = document.createElement('div'); r3.className = 'tr'; pb.appendChild(r3); var ps = document.createElement('select'); ps.style.cssText = 'flex:1;min-width:0;background:#333;color:#eee;border:1px solid #555;padding:4px'; r3.appendChild(ps);
+  function btn(r, t, f, ti) { var b = document.createElement('button'); b.textContent = t; b.title = ti || ''; b.onclick = function () { if (!busy) f(); }; r.appendChild(b); return b; }
+  function pts() { ev('TSFX.points()', function (r) { ps.innerHTML = ''; if (String(r).indexOf('OK|') !== 0) { var o = document.createElement('option'); o.textContent = String(r).replace('ERR ', ''); ps.appendChild(o); return; } r.slice(3).split('|').forEach(function (n) { var o = document.createElement('option'); o.value = n; o.textContent = n; ps.appendChild(o); }); }); }
+  btn(r3, '↻', pts, 'هات النقط من الكومبوزيشن المفتوحة');
+  var r4 = document.createElement('div'); r4.className = 'tr'; pb.appendChild(r4); var sz = document.createElement('label'), sc = document.createElement('input'); sc.type = 'checkbox'; sc.checked = true; sc.style.cssText = 'width:auto;margin:0 0 0 4px'; sz.style.cssText = 'flex:1;font-size:12px;color:#ccc'; sz.title = 'يكبر لما الكاميرا تقرب ويصغر لما تبعد'; sz.appendChild(sc); sz.appendChild(document.createTextNode('يكبر ويصغر مع الكاميرا')); r4.appendChild(sz);
+  function res(r) { var ok = String(r).indexOf('OK') === 0; say(ok ? 'تم' : String(r).replace('ERR ', ''), !ok); }
+  btn(r4, 'لزق المعلَّم', function () { if (!ps.value) return say('دوس ↻ الأول', 1); ev('TSFX.stick(' + J(ps.value) + ',' + (sc.checked ? 1 : 0) + ')', res); }, 'الطبقات اللي معلّم عليها في أفتر (نص، لوجو، صورة) تمشي مع النقطة');
+  var r5 = document.createElement('div'); r5.className = 'tr'; pb.appendChild(r5); var lt = document.createElement('input'); lt.placeholder = 'نص جديد (سطر تاني بعد | )'; lt.style.cssText = 'flex:1;margin:0'; r5.appendChild(lt); var bg = document.createElement('input'); bg.type = 'checkbox'; bg.title = 'بخلفية بيضا'; bg.style.cssText = 'width:auto;margin:0 4px'; r5.appendChild(bg);
+  btn(r5, '✚ نص', function () { if (!ps.value) return say('دوس ↻ الأول', 1); if (!lt.value.trim()) return say('اكتب النص الأول', 1); ev('TSFX.addLabel(' + [ps.value, lt.value.trim(), 'DINNextLTArabic-Black'].map(J).join(',') + ',' + (sc.checked ? 1 : 0) + ',' + (bg.checked ? 1 : 0) + ')', res); }, 'نص جديد واقف على النقطة من اللحظة اللي فيها المؤشر');
+  pts(); draw();
+})();

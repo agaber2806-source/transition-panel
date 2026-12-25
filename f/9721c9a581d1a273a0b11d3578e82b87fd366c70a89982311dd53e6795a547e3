@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ExtensionManifest Version="7.0" ExtensionBundleId="com.local.transitionsfx.ae" ExtensionBundleVersion="1.0.0" ExtensionBundleName="Real Estate 3D">
+<ExtensionList><Extension Id="com.local.transitionsfx.ae.panel" Version="1.0.0"/></ExtensionList>
+<ExecutionEnvironment><HostList><Host Name="AEFT" Version="[18.0,99.9]"/></HostList><LocaleList><Locale Code="All"/></LocaleList><RequiredRuntimeList><RequiredRuntime Name="CSXS" Version="9.0"/></RequiredRuntimeList></ExecutionEnvironment>
+<DispatchInfoList><Extension Id="com.local.transitionsfx.ae.panel"><DispatchInfo>
+<Resources><MainPath>./index.html</MainPath><ScriptPath>./host.jsx</ScriptPath><CEFCommandLine><Parameter>--allow-file-access-from-files</Parameter></CEFCommandLine></Resources>
+<Lifecycle><AutoVisible>true</AutoVisible></Lifecycle>
+<UI><Type>Panel</Type><Menu>Real Estate 3D</Menu><Geometry><Size><Height>700</Height><Width>360</Width></Size><MinSize><Height>200</Height><Width>260</Width></MinSize></Geometry></UI>
+</DispatchInfo></Extension></DispatchInfoList></ExtensionManifest>
